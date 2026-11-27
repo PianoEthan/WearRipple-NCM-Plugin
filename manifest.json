@@ -1,0 +1,22 @@
+{
+  "api": 1,
+  "id": "dev.wearripple.netease",
+  "name": "网易云音乐",
+  "version": "0.1.0",
+  "accountSession": true,
+  "networkHosts": [
+    "music.163.com",
+    "m10.music.126.net",
+    "m701.music.126.net",
+    "m801.music.126.net"
+  ],
+  "operations": [
+    "ui.open",
+    "account.login",
+    "account.poll",
+    "account.logout",
+    "catalog.search",
+    "catalog.play",
+    "media.resolve"
+  ]
+}
