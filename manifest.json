@@ -2,7 +2,7 @@
   "api": 1,
   "id": "dev.wearripple.netease",
   "name": "网易云音乐",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "accountSession": true,
   "networkHosts": [
     "music.163.com",

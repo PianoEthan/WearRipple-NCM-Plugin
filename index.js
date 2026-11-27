@@ -286,8 +286,9 @@ function roomStep(operation, params, session, response, state) {
         case "playlist": {
             const playback = playbackOf(body.data?.playCommand);
             const playlist = body.data?.playlist;
-            const list = playlist?.displayList?.result ?? [];
-            const ids = [...new Set(list.map(String).filter(id => /^[1-9][0-9]{0,14}$/.test(id)))];
+            const random = /RANDOM|SHUFFLE/i.test(String(playlist?.playMode ?? ""));
+            const list = playlist?.[random ? "randomList" : "displayList"]?.result ?? [];
+            const ids = [...new Set(list.map(value => roomTrackId(value)).filter(Boolean))];
             if (playback && !ids.includes(playback.trackId)) ids.unshift(playback.trackId);
             if (!ids.length) return roomView(state.room);
             const start = playback ? Math.max(0, ids.indexOf(playback.trackId) - 4) : 0;
@@ -320,6 +321,16 @@ function roomStep(operation, params, session, response, state) {
         default:
             throw new Error("Invalid room continuation");
     }
+}
+
+// MeiloX accepts both scalar IDs and the wrapped IDs used by the room API.
+function roomTrackId(value, depth = 0) {
+    if (depth > 5) return null;
+    if (value && typeof value === "object") {
+        return roomTrackId(value.id ?? value.value ?? value.songId, depth + 1);
+    }
+    const id = String(value ?? "");
+    return /^[1-9][0-9]{0,14}$/.test(id) ? id : null;
 }
 
 function roomTracks(room, ids, playback, known, session) {

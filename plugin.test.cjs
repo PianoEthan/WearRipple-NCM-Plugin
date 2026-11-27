@@ -177,3 +177,22 @@ test("joining uses a direct invite; room synchronization uses heartbeat and auth
     assert.equal(run("room.leave", params, { session: "ticket", body: { code: 200 },
         continuation: leave.continuation }).type, "room.closed");
 });
+
+test("room queues retain wrapped track IDs and follow the provider's shuffle order", () => {
+    const params = { roomId: "room:123", knownTracks: [
+        { id: "101", title: "曲一" }, { id: "102", title: "曲二" }, { id: "103", title: "曲三" }
+    ] };
+    const room = { id: params.roomId, members: [], creator: "99" };
+    const finish = playlist => run("room.sync", params, { session: "ticket", continuation: { step: "playlist", room },
+        body: { code: 200, data: { playlist } } });
+    const ordered = finish({ playMode: "SEQUENCE", displayList: { result: [
+        { id: 101 }, { value: "102" }, { songId: { id: 103 } }, { id: 101 }, { id: "invalid" }
+    ] } });
+    assert.equal(ordered.type, "room");
+    assert.deepEqual(ordered.tracks.map(track => track.id), ["101", "102", "103"]);
+    for (const playMode of ["RANDOM", "SHUFFLE"]) {
+        const shuffled = finish({ playMode, displayList: { result: [101, 102, 103] },
+            randomList: { result: [{ value: 103 }, 101, { songId: 102 }] } });
+        assert.deepEqual(shuffled.tracks.map(track => track.id), ["103", "101", "102"]);
+    }
+});
