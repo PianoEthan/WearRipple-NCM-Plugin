@@ -10,4 +10,6 @@
 
 本插件使用网易云网站的接口，服务端可能变更行为。已在 Wear OS 模拟器验证未登录时的搜歌、生成二维码、部分曲目的在线播放、插件曲目的歌词，以及没有内嵌或伴随歌词的本地歌曲自动匹配。真实账号扫码、获准下载及双端房间同步仍待联调。
 
+扫码登录按原始接口解析 `Set-Cookie`、正文的 `cookieSet` 数组和 `cookie` 字符串或数组。参考开源客户端 [yunting 的扫码实现](https://github.com/nephelesound/yunting/blob/a208df7aa3cfd42e2a1dfdfcf3eb0a85f045aa41/src/session.cpp#L248)。只在确认登录且取得有效 `MUSIC_U` 后保存会话；页面不携带凭据。服务拒绝时显示状态码并提供重新登录。
+
 `node --test` 可验证插件协议与边界，不使用账号或网络。

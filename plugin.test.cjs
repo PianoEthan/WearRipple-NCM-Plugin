@@ -28,7 +28,39 @@ test("QR challenge polls until a session is issued; the cookie stays out of the 
     assert.equal(result.value, "opaque_ticket");
     assert.ok(!JSON.stringify(result.page).includes("opaque_ticket"));
     assert.equal(run("account.logout").value, null);
-    assert.throws(() => run("account.poll", challenge.poll.params, { body: { code: 803 } }));
+    const missing = run("account.poll", challenge.poll.params, { body: { code: 803 } });
+    assert.equal(missing.type, "page");
+    assert.equal(missing.blocks[0].text, "登录未完成，请重试");
+    assert.equal(missing.blocks[1].action.operation, "account.login");
+});
+
+test("confirmed QR login accepts raw API inline cookie formats without exposing the credential", () => {
+    const cookies = [
+        { cookieSet: ["OTHER=ignored; Path=/", "MUSIC_U=inline_ticket; Path=/; HttpOnly"] },
+        { cookie: "__csrf=test_csrf; MUSIC_U=inline_ticket; OTHER=ignored" },
+        { cookie: ["__csrf=test_csrf", "MUSIC_U=inline_ticket; Path=/"] }
+    ];
+    for (const cookie of cookies) {
+        const result = run("account.poll", { key: "test-key" }, { body: { code: 803, ...cookie } });
+        assert.equal(result.type, "session");
+        assert.equal(result.value, "inline_ticket");
+        assert.ok(!JSON.stringify(result.page).includes("inline_ticket"));
+        assert.ok(result.page.blocks.some(block => block.action?.operation === "account.logout"));
+    }
+});
+
+test("QR login reports service refusal and never saves a missing or unsafe credential", () => {
+    for (const cookie of ["MUSIC_U=", "MUSIC_U=bad\r\nInjected: yes", "OTHER=not_a_credential"]) {
+        const result = run("account.poll", { key: "test-key" }, { body: { code: 803, cookie } });
+        assert.equal(result.type, "page");
+        assert.equal(result.value, undefined);
+        assert.equal(result.blocks[1].action.operation, "account.login");
+    }
+    const refused = run("account.poll", { key: "test-key" }, { body: { code: 8821, message: "untrusted server text" } });
+    assert.equal(refused.blocks[0].text, "网易云登录失败（8821）");
+    assert.ok(!JSON.stringify(refused).includes("untrusted server text"));
+    const scanned = run("account.poll", { key: "test-key" }, { body: { code: "802" } });
+    assert.ok(scanned.poll);
 });
 
 test("search builds a playable queue and sends authentication only to NetEase", () => {

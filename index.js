@@ -60,12 +60,25 @@ function keyOf(key) {
     return key;
 }
 
-function loginCookie(response) {
-    for (const header of response.headers?.["set-cookie"] ?? []) {
-        const match = /^MUSIC_U=([^;]+)/.exec(header);
-        if (match && /^[a-zA-Z0-9%._~+=/-]{1,4000}$/.test(match[1])) return match[1];
+function loginCookie(response, body) {
+    // The raw QR API can return cookies inline instead of in Set-Cookie.
+    // See nephelesound/yunting, src/session.cpp, Session::poll.
+    const inline = typeof body.cookie === "string" ? [body.cookie]
+        : Array.isArray(body.cookie) ? body.cookie : [];
+    const cookies = [
+        ...(response.headers?.["set-cookie"] ?? []),
+        ...(Array.isArray(body.cookieSet) ? body.cookieSet : []),
+        ...inline
+    ];
+    let value;
+    for (const cookie of cookies) {
+        if (typeof cookie !== "string") continue;
+        for (const pair of cookie.split(";")) {
+            const match = /^MUSIC_U=([^;]*)$/.exec(pair.trim());
+            if (match) value = match[1];
+        }
     }
-    throw new Error("No sign-in cookie issued");
+    return typeof value === "string" && /^[a-zA-Z0-9%._~+=/-]{1,4000}$/.test(value) ? value : null;
 }
 
 function trackId(value) {
@@ -325,20 +338,27 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             if (!response) return post("/api/login/qrcode/unikey", { type: 1 });
             const body = json(response);
             if (body.code !== 200) throw new Error("QR challenge unavailable");
-            return scan(keyOf(body.unikey), "用手机上的网易云音乐扫码");
+            return scan(keyOf(body.unikey), "用网易云音乐扫码");
         }
         case "account.poll": {
             const key = keyOf(params.key);
             if (!response) return post("/api/login/qrcode/client/login", { key, type: 1 });
-            switch (json(response).code) {
-                case 800: return account("二维码已过期。", action("重新生成", "account.login"));
-                case 801: return scan(key, "用手机上的网易云音乐扫码");
-                case 802: return scan(key, "请在手机上确认登录");
+            const body = json(response);
+            switch (Number(body.code)) {
+                case 800: return account("二维码已过期", action("重新生成", "account.login"));
+                case 801: return scan(key, "用网易云音乐扫码");
+                case 802: return scan(key, "在手机上确认登录");
                 case 803: {
-                    const value = loginCookie(response);
+                    const value = loginCookie(response, body);
+                    if (!value) return account("登录未完成，请重试", action("重新登录", "account.login"));
                     return { type: "session", value, page: home(value) };
                 }
-                default: throw new Error("QR sign-in failed");
+                default: {
+                    const code = Number(body.code);
+                    const message = Number.isInteger(code) && code > 0 && code < 100000000
+                        ? "网易云登录失败（" + code + "）" : "暂时无法登录，请重试";
+                    return account(message, action("重新登录", "account.login"));
+                }
             }
         }
         case "account.logout":
