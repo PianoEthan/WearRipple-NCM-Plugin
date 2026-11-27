@@ -15,6 +15,7 @@ function action(label, operation, params = {}, fields = []) {
 function home(session) {
     return page("home", "网易云音乐", [
         { type: "field", id: "query", label: "歌曲或歌手" },
+        { type: "offline.library" },
         session
             ? action("退出登录", "account.logout")
             : action("扫码登录", "account.login")
@@ -80,7 +81,7 @@ function searchPage(body, query, offset) {
         artist: (song.artists ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160)
     }));
     const blocks = tracks.map(({ title, artist }, index) => ({
-        ...action(title, "catalog.play", { tracks, index }),
+        ...action(title, "catalog.track", { tracks, index }),
         ...(artist ? { subtitle: artist } : {})
     }));
     if (!blocks.length) blocks.push({ type: "text", text: "没有找到歌曲" });
@@ -143,6 +144,14 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
+        case "catalog.track": {
+            const track = params.tracks?.[params.index];
+            if (!track) throw new Error("Track missing");
+            return page("track", track.title, [
+                ...(track.artist ? [{ type: "text", text: track.artist }] : []),
+                { type: "offline.track", track }
+            ], { edgeAction: action("播放", "catalog.play", params) });
+        }
         case "media.resolve": {
             const id = trackId(params.trackId);
             if (!response) return post("/api/song/enhance/player/url/v1", {
@@ -154,6 +163,16 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
                 throw new Error("Track is unavailable for full playback");
             }
             return { type: "stream", url: item.url.replace(/^http:/, "https:") };
+        }
+        case "media.download": {
+            if (!session) return { type: "unavailable" };
+            const id = trackId(params.trackId);
+            if (!response) return post("/api/song/enhance/download/url/v1", { id, level: "standard" }, session);
+            const body = json(response);
+            const item = body.data;
+            if (body.code !== 200 || item?.code !== 200 || String(item.id) !== id ||
+                item.freeTrialInfo || !cdn.test(item.url ?? "")) return { type: "unavailable" };
+            return { type: "download", url: item.url.replace(/^http:/, "https:") };
         }
         case "lyrics.get":
             return response ? lyricsResult(json(response)) : lyricsRequest(trackId(params.trackId));

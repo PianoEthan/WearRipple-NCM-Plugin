@@ -41,9 +41,27 @@ test("search builds a playable queue and sends authentication only to NetEase", 
             { id: 102, name: "曲乙", artists: [] }] }
     } });
     const { operation, params } = page.blocks[1].action;
-    const play = run(operation, params);
+    const track = run(operation, params);
+    assert.equal(track.blocks.find(block => block.type === "offline.track").track.id, "102");
+    const play = run(track.edgeAction.action.operation, track.edgeAction.action.params);
     assert.deepEqual(play.tracks.map(track => track.id), ["101", "102"]);
     assert.equal(play.index, 1);
+});
+
+test("offline download is separate from streaming, requires authenticated provider approval", () => {
+    const params = { trackId: "101" };
+    assert.ok(run("ui.open").blocks.some(block => block.type === "offline.library"));
+    assert.equal(run("media.download", params).type, "unavailable");
+    const request = run("media.download", params, { session: "ticket" }).request;
+    assert.equal(new URL(request.url).pathname, "/api/song/enhance/download/url/v1");
+    assert.equal(request.headers.Cookie, "MUSIC_U=ticket");
+    const finish = (data, code = 200) => run("media.download", params, { session: "ticket", body: { code, data } });
+    const allowed = { id: 101, code: 200, url: "https://m10.music.126.net/authorized.mp3" };
+    assert.equal(finish(allowed).type, "download");
+    assert.equal(finish(null, 301).type, "unavailable");
+    assert.equal(finish({ ...allowed, code: 404 }).type, "unavailable");
+    assert.equal(finish({ ...allowed, id: 102 }).type, "unavailable");
+    assert.equal(finish({ ...allowed, freeTrialInfo: {} }).type, "unavailable");
 });
 
 test("resolve rejects previews and unknown hosts; no account data travels with the stream", () => {
