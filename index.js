@@ -16,6 +16,7 @@ function home(session) {
     return page("home", "网易云音乐", [
         { type: "field", id: "query", label: "歌曲或歌手" },
         { type: "offline.library" },
+        action("一起听", "room.menu"),
         session
             ? action("退出登录", "account.logout")
             : action("扫码登录", "account.login")
@@ -108,7 +109,215 @@ function matchKey(text) {
     return String(text).normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+const roomApi = "/api/listen/together";
+const invitePrefix = "https://st.music.163.com/listen-together/share?";
+
+function roomIdOf(value) {
+    if (typeof value !== "string" || !/^[a-zA-Z0-9_+=:/.-]{1,150}$/.test(value)) throw new Error("Invalid room ID");
+    return value;
+}
+
+function invitation(value) {
+    const link = String(value ?? "").trim();
+    if (!link.startsWith(invitePrefix)) throw new Error("Use a direct NetEase invitation link");
+    const query = Object.fromEntries(link.slice(invitePrefix.length).split("&").map(part => {
+        const delimiter = part.indexOf("=");
+        return [part.slice(0, delimiter), decodeURIComponent(part.slice(delimiter + 1))];
+    }));
+    return { roomId: roomIdOf(query.roomId), inviterId: trackId(query.inviterId) };
+}
+
+function roomDescription(info) {
+    return {
+        id: roomIdOf(info.roomId),
+        members: (info.roomUsers ?? []).filter(user => user.userId)
+            .slice(0, 16).map(user => String(user.nickname || "网易云用户").slice(0, 80)),
+        creator: info.creatorId ? trackId(info.creatorId) : null
+    };
+}
+
+function roomView(room, tracks = [], playback = null) {
+    const result = { type: "room", id: room.id, title: "网易云一起听", members: room.members, tracks };
+    if (playback) {
+        result.playback = playback;
+        if (room.creator) result.inviteUrl = invitePrefix + "roomId=" + encodeURIComponent(room.id) +
+            "&inviterId=" + room.creator + "&songId=" + playback.trackId;
+    }
+    return result;
+}
+
+function roomMenu(session) {
+    if (!session) return page("roomMenu", "一起听", [
+        { type: "text", text: "登录后可以创建房间，或通过邀请链接加入。" },
+        action("扫码登录", "account.login")
+    ]);
+    return page("roomMenu", "一起听", [
+        { type: "text", text: "发起一起听时，先搜索并打开一首歌。" },
+        action("继续已有房间", "room.resume"),
+        { type: "field", id: "invite", label: "网易云邀请链接" }
+    ], { edgeAction: action("加入", "room.join", {}, ["invite"]) });
+}
+
+function roomStatus(session) {
+    return post(roomApi + "/status/get", {}, session, { step: "status" });
+}
+
+function position(value) {
+    const ms = Number(value);
+    return Number.isFinite(ms) ? Math.min(86400000, Math.max(0, Math.trunc(ms))) : 0;
+}
+
+function playbackOf(command) {
+    if (!command?.targetSongId || !/^[1-9][0-9]{0,14}$/.test(String(command.targetSongId))) return null;
+    const status = String(command.playStatus ?? "").toUpperCase();
+    return {
+        trackId: trackId(command.targetSongId),
+        positionMs: position(command.progress),
+        playing: status === "PLAY" || status === "PLAYING" ||
+            (!status && ["PLAY", "NEXT", "PREV", "GOTO"].includes(String(command.commandType).toUpperCase())),
+        revision: Math.max(0, Math.trunc(Number(command.serverSeq) || 0))
+    };
+}
+
+function reportCommand(roomId, targetId, action, local, session, next) {
+    if (!["play", "pause", "select"].includes(action)) throw new Error("Unknown room action");
+    const commandInfo = {
+        commandType: action === "select" ? "GOTO" : action.toUpperCase(),
+        targetSongId: targetId,
+        formerSongId: local?.trackId ? trackId(local.trackId) : "-1",
+        progress: action === "select" || local?.trackId !== targetId ? 0 : position(local.positionMs),
+        playStatus: action === "pause" ? "PAUSE" : "PLAY",
+        clientSeq: Date.now()
+    };
+    return post(roomApi + "/play/command/report", { roomId, commandInfo: JSON.stringify(commandInfo) },
+        session, next);
+}
+
+function roomStep(operation, params, session, response, state) {
+    if (operation === "room.menu") return roomMenu(session);
+    if (!session) throw new Error("Sign-in required");
+    if (!response) switch (operation) {
+        case "room.create":
+            if (!Array.isArray(params.tracks) || !params.tracks[params.index]) throw new Error("Choose a track first");
+            return post(roomApi + "/room/create", { refer: "songplay_more" }, session, { step: "create" });
+        case "room.join":
+            return post(roomApi + "/room/check", { roomId: invitation(params.invite).roomId }, session, { step: "joinCheck" });
+        case "room.sync":
+            if (params.local?.trackId && !params.local.previousTrackId) {
+                return post(roomApi + "/heartbeat", {
+                    roomId: roomIdOf(params.roomId), songId: trackId(params.local.trackId),
+                    playStatus: params.local.playing ? "PLAY" : "PAUSE", progress: position(params.local.positionMs)
+                }, session, { step: "heartbeat" });
+            }
+            return roomStatus(session);
+        case "room.resume":
+            return roomStatus(session);
+        case "room.control":
+            return reportCommand(roomIdOf(params.roomId), trackId(params.trackId), params.action, params.local,
+                session, { step: "command" });
+        case "room.leave":
+            return post(roomApi + "/end/v2", { roomId: roomIdOf(params.roomId) }, session, { step: "leave" });
+        default:
+            throw new Error("Unsupported room operation");
+    }
+    const body = json(response);
+    if (body.code !== 200) {
+        if (body.code === 301 && operation === "room.sync") return { type: "room.closed" };
+        if (state.step === "heartbeat") return roomStatus(session);
+        throw new Error("Room service rejected the request");
+    }
+    switch (state.step) {
+        case "create": {
+            const room = roomDescription(body.data?.roomInfo);
+            return post("/api/nuser/account/get", {}, session, { step: "seedAccount", room });
+        }
+        case "seedAccount": {
+            const userId = trackId(body.profile?.userId ?? body.account?.id);
+            const ids = [...new Set(params.tracks.map(track => trackId(track.id)))].slice(0, 10);
+            const playlistParam = {
+                commandType: "REPLACE", version: [{ userId, version: 1 }],
+                anchorSongId: "", anchorPosition: -1, randomList: ids, displayList: ids
+            };
+            return post(roomApi + "/sync/list/command/report", {
+                roomId: state.room.id, playlistParam: JSON.stringify(playlistParam)
+            }, session, { step: "seedQueue", room: state.room });
+        }
+        case "seedQueue":
+            return reportCommand(state.room.id, trackId(params.tracks[params.index].id), "select", null,
+                session, { step: "seedCommand", room: state.room });
+        case "seedCommand":
+            return roomView(state.room);
+        case "joinCheck":
+            if (body.data?.joinable !== true) throw new Error("Room is not open");
+            return post(roomApi + "/play/invitation/accept", { ...invitation(params.invite), refer: "inbox_invite" },
+                session, { step: "join" });
+        case "join":
+            {
+                const room = roomDescription(body.data?.roomInfo);
+                if (room.id !== invitation(params.invite).roomId) throw new Error("Unexpected room");
+                return roomView(room);
+            }
+        case "command":
+        case "heartbeat":
+            return roomStatus(session);
+        case "status": {
+            const info = body.data?.inRoom ? body.data.roomInfo : null;
+            if (!info) return operation === "room.resume"
+                ? page("noRoom", "一起听", [{ type: "text", text: "没有正在进行的房间。" }])
+                : { type: "room.closed" };
+            const room = roomDescription(info);
+            if (params.roomId && room.id !== params.roomId) return { type: "room.closed" };
+            if (operation === "room.resume") return roomView(room);
+            return post(roomApi + "/sync/playlist/get", { roomId: room.id }, session, { step: "playlist", room });
+        }
+        case "playlist": {
+            const playback = playbackOf(body.data?.playCommand);
+            const playlist = body.data?.playlist;
+            const list = playlist?.displayList?.result ?? [];
+            const ids = [...new Set(list.map(String).filter(id => /^[1-9][0-9]{0,14}$/.test(id)))];
+            if (playback && !ids.includes(playback.trackId)) ids.unshift(playback.trackId);
+            if (!ids.length) return roomView(state.room);
+            const start = playback ? Math.max(0, ids.indexOf(playback.trackId) - 4) : 0;
+            const visible = ids.slice(start, start + 10);
+            const local = params.local;
+            if (operation === "room.sync" && playback?.playing && local?.playing &&
+                local.previousTrackId === playback.trackId && ids.includes(local.trackId)) {
+                return reportCommand(state.room.id, trackId(local.trackId), "select", { trackId: playback.trackId },
+                    session, { step: "advance", room: state.room, ids: visible, playback: {
+                        trackId: local.trackId, playing: true, positionMs: 0, revision: playback.revision
+                    } });
+            }
+            return roomTracks(state.room, visible, playback, params.knownTracks, session);
+        }
+        case "advance":
+            return roomTracks(state.room, state.ids, state.playback, params.knownTracks, session);
+        case "details": {
+            const byId = new Map((body.songs ?? []).map(song => [String(song.id), song]));
+            const tracks = state.ids.map(id => {
+                const song = byId.get(id);
+                return {
+                    id, title: String(song?.name || "曲目 " + id).slice(0, 80),
+                    artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160)
+                };
+            });
+            return roomView(state.room, tracks, state.playback);
+        }
+        case "leave":
+            return { type: "room.closed" };
+        default:
+            throw new Error("Invalid room continuation");
+    }
+}
+
+function roomTracks(room, ids, playback, known, session) {
+    const byId = new Map((known ?? []).map(track => [track.id, track]));
+    if (ids.every(id => byId.has(id))) return roomView(room, ids.map(id => byId.get(id)), playback);
+    return post("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id }))) }, session,
+        { step: "details", room, ids, playback });
+}
+
 globalThis.wearRipple = ({ operation, params, session, response, continuation }) => {
+    if (operation.startsWith("room.")) return roomStep(operation, params, session, response, continuation);
     switch (operation) {
         case "ui.open":
             return home(session);
@@ -149,6 +358,7 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             if (!track) throw new Error("Track missing");
             return page("track", track.title, [
                 ...(track.artist ? [{ type: "text", text: track.artist }] : []),
+                ...(session ? [action("发起一起听", "room.create", params)] : []),
                 { type: "offline.track", track }
             ], { edgeAction: action("播放", "catalog.play", params) });
         }

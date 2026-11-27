@@ -87,3 +87,61 @@ test("local lyrics require an unambiguous exact title and artist; provider track
     const result = run("lyrics.match", params, { body, continuation: next.continuation });
     assert.equal(result.lrc, "[00:01.00]lyrics\n[00:01.00]译文");
 });
+
+test("create room seeds the provider queue and selected song within four HTTP requests", () => {
+    const params = { tracks: [{ id: "101", title: "曲一" }, { id: "102", title: "曲二" }], index: 1 };
+    const info = { roomId: "room:123", creatorId: 99, roomUsers: [{ userId: 99, nickname: "开房人" }] };
+    const request = (last, body) => run("room.create", params, {
+        session: "ticket", body, continuation: last?.continuation
+    });
+    let step = request();
+    assert.equal(new URL(step.request.url).pathname, "/api/listen/together/room/create");
+    step = request(step, { code: 200, data: { roomInfo: info } });
+    assert.equal(new URL(step.request.url).pathname, "/api/nuser/account/get");
+    step = request(step, { code: 200, profile: { userId: 99 } });
+    const queue = JSON.parse(new URLSearchParams(step.request.body).get("playlistParam"));
+    assert.deepEqual(queue.displayList, ["101", "102"]);
+    step = request(step, { code: 200 });
+    const command = JSON.parse(new URLSearchParams(step.request.body).get("commandInfo"));
+    assert.equal(command.commandType, "GOTO");
+    assert.equal(command.targetSongId, "102");
+    const room = request(step, { code: 200 });
+    assert.equal(room.type, "room");
+    assert.deepEqual(room.members, ["开房人"]);
+});
+
+test("joining uses a direct invite; room synchronization uses heartbeat and authoritative playback", () => {
+    const info = { roomId: "room:123", creatorId: 99, roomUsers: [{ userId: 99, nickname: "开房人" }] };
+    const invite = { invite: "https://st.music.163.com/listen-together/share?roomId=room%3A123&inviterId=99&songId=101" };
+    assert.throws(() => run("room.join", { invite: "https://other.com/" }, { session: "ticket" }));
+    const check = run("room.join", invite, { session: "ticket" });
+    assert.match(check.request.url, /\/room\/check$/);
+    const join = run("room.join", invite, { session: "ticket", body: { code: 200, data: { joinable: true } },
+        continuation: check.continuation });
+    assert.equal(new URLSearchParams(join.request.body).get("inviterId"), "99");
+    const joined = run("room.join", invite, { session: "ticket", body: {
+        code: 200, data: { roomInfo: info }
+    }, continuation: join.continuation });
+    assert.equal(joined.id, "room:123");
+
+    const params = { roomId: "room:123", local: { trackId: "101", positionMs: 5000, playing: true },
+        knownTracks: [{ id: "101", title: "曲一", artist: "歌手" }] };
+    const sync = (last, body) => run("room.sync", params, { session: "ticket", body, continuation: last?.continuation });
+    const heartbeat = sync();
+    assert.match(heartbeat.request.url, /\/heartbeat$/);
+    const status = sync(heartbeat, { code: 200 });
+    const playlist = sync(status, { code: 200, data: { inRoom: true, roomInfo: info } });
+    const view = sync(playlist, { code: 200, data: {
+        playlist: { displayList: { result: ["101"] } },
+        playCommand: { targetSongId: 101, progress: 6000, playStatus: "PAUSE", serverSeq: 4 }
+    } });
+    assert.deepEqual(view.playback, { trackId: "101", positionMs: 6000, playing: false, revision: 4 });
+    assert.equal(view.inviteUrl, invite.invite);
+    const control = run("room.control", { ...params, action: "pause", trackId: "101" }, { session: "ticket" });
+    const command = JSON.parse(new URLSearchParams(control.request.body).get("commandInfo"));
+    assert.equal(command.commandType, "PAUSE");
+    assert.equal(command.progress, 5000);
+    const leave = run("room.leave", params, { session: "ticket" });
+    assert.equal(run("room.leave", params, { session: "ticket", body: { code: 200 },
+        continuation: leave.continuation }).type, "room.closed");
+});
