@@ -32,7 +32,7 @@ function scan(key, message) {
     ], { poll: { params: { key } } });
 }
 
-function post(path, values, session) {
+function post(path, values, session, continuation = {}) {
     const headers = { "Content-Type": "application/x-www-form-urlencoded" };
     if (session) headers.Cookie = "MUSIC_U=" + session;
     return {
@@ -44,7 +44,7 @@ function post(path, values, session) {
             body: Object.entries(values).map(([k, v]) =>
                 encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&")
         },
-        continuation: {}
+        continuation
     };
 }
 
@@ -91,7 +91,23 @@ function searchPage(body, query, offset) {
         : {});
 }
 
-globalThis.wearRipple = ({ operation, params, session, response }) => {
+function lyricsRequest(id) {
+    return post("/api/song/lyric", { id, lv: -1, tv: -1 }, null, { lyrics: true });
+}
+
+function lyricsResult(body) {
+    const lrc = body.lrc?.lyric;
+    if (body.code !== 200 || typeof lrc !== "string" || !lrc.trim()) return { type: "no_match" };
+    const translated = body.tlyric?.lyric;
+    return { type: "lyrics", lrc: typeof translated === "string" && translated.trim()
+        ? lrc + "\n" + translated : lrc };
+}
+
+function matchKey(text) {
+    return String(text).normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+globalThis.wearRipple = ({ operation, params, session, response, continuation }) => {
     switch (operation) {
         case "ui.open":
             return home(session);
@@ -138,6 +154,21 @@ globalThis.wearRipple = ({ operation, params, session, response }) => {
                 throw new Error("Track is unavailable for full playback");
             }
             return { type: "stream", url: item.url.replace(/^http:/, "https:") };
+        }
+        case "lyrics.get":
+            return response ? lyricsResult(json(response)) : lyricsRequest(trackId(params.trackId));
+        case "lyrics.match": {
+            const title = String(params.title ?? "").trim();
+            const artist = String(params.artist ?? "").trim();
+            if (!title || !artist) return { type: "no_match" };
+            if (!response) return post("/api/search/get", { s: title + " " + artist, type: 1, limit: 10, offset: 0 });
+            const body = json(response);
+            if (continuation?.lyrics) return lyricsResult(body);
+            const matches = (body.result?.songs ?? []).filter(song =>
+                matchKey(song.name) === matchKey(title) &&
+                matchKey((song.artists ?? []).map(item => item.name).join(" / ")) === matchKey(artist));
+            if (body.code !== 200 || matches.length !== 1) return { type: "no_match" };
+            return lyricsRequest(trackId(matches[0].id));
         }
         default:
             throw new Error("Unsupported operation");

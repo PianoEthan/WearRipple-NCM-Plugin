@@ -17,6 +17,8 @@
     "account.logout",
     "catalog.search",
     "catalog.play",
-    "media.resolve"
+    "media.resolve",
+    "lyrics.get",
+    "lyrics.match"
   ]
 }

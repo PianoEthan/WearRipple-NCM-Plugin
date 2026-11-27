@@ -6,12 +6,12 @@ const vm = require("node:vm");
 const manifest = JSON.parse(readFileSync("manifest.json"));
 const source = new vm.Script(readFileSync("index.js", "utf8"));
 
-function run(operation, params = {}, { session, body, headers = {} } = {}) {
+function run(operation, params = {}, { session, body, headers = {}, continuation } = {}) {
     assert.ok(manifest.operations.includes(operation));
     const sandbox = vm.createContext({});
     source.runInContext(sandbox);
     const response = body && { status: 200, body: JSON.stringify(body), headers };
-    return JSON.parse(JSON.stringify(sandbox.wearRipple({ operation, params, session, response })));
+    return JSON.parse(JSON.stringify(sandbox.wearRipple({ operation, params, session, response, continuation })));
 }
 
 test("QR challenge polls until a session is issued; the cookie stays out of the page", () => {
@@ -53,4 +53,19 @@ test("resolve rejects previews and unknown hosts; no account data travels with t
     assert.throws(() => finish({ ...valid, code: 404 }));
     assert.throws(() => finish({ ...valid, freeTrialInfo: { start: 0, end: 30 } }));
     assert.throws(() => finish({ ...valid, url: "https://not-allowed.test/track.mp3" }));
+});
+
+test("local lyrics require an unambiguous exact title and artist; provider tracks use their ID", () => {
+    const params = { title: " Song ", artist: "Ａrtist" };
+    const correct = { id: 244, name: "Song", artists: [{ name: "Artist" }] };
+    const cover = { id: 245, name: "Song", artists: [{ name: "Cover singer" }] };
+    const results = songs => run("lyrics.match", params, { body: { code: 200, result: { songs } } });
+    assert.equal(results([cover]).type, "no_match");
+    assert.equal(results([correct, { ...correct, id: 246 }]).type, "no_match");
+    const next = results([correct, cover]);
+    assert.equal(new URLSearchParams(next.request.body).get("id"), "244");
+    assert.equal(run("lyrics.get", { trackId: "244" }).request.url, next.request.url);
+    const body = { code: 200, lrc: { lyric: "[00:01.00]lyrics" }, tlyric: { lyric: "[00:01.00]译文" } };
+    const result = run("lyrics.match", params, { body, continuation: next.continuation });
+    assert.equal(result.lrc, "[00:01.00]lyrics\n[00:01.00]译文");
 });
