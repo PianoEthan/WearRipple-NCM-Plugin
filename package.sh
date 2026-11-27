@@ -4,5 +4,6 @@ cd "$(dirname "$0")"
 mkdir -p dist
 name=dist/netease.wrplugin
 rm -f "$name"
-zip -q -X "$name" manifest.json index.js
+node build.cjs
+(cd dist/package && zip -q -X ../netease.wrplugin manifest.json index.js LICENSE NOTICE)
 printf '%s\n' "$PWD/$name"

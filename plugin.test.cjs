@@ -4,7 +4,32 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const manifest = JSON.parse(readFileSync("manifest.json"));
-const source = new vm.Script(readFileSync("index.js", "utf8"));
+const { createDecipheriv, createCipheriv, createHash } = require("node:crypto");
+const source = new vm.Script(require("./build.cjs").script());
+const device = { id: "A".repeat(52), buildver: "1795774027" };
+const ticket = JSON.stringify({ device, cookies: { MUSIC_U: "ticket", __csrf: "fake_csrf", NMTID: "fake_nmtid" } });
+const pollParams = { key: "test-key", device, cookies: {} };
+
+// Independent native-crypto decoder checks what the service actually receives.
+function payload(request) {
+    const params = new URLSearchParams(request.body).get("params");
+    if (!params) return Object.fromEntries(new URLSearchParams(request.body));
+    const decipher = createDecipheriv("aes-128-ecb", Buffer.from("e82ckenh8dichen8"), null);
+    const plain = Buffer.concat([decipher.update(Buffer.from(params, "hex")), decipher.final()]).toString();
+    const [path, json, digest] = plain.split("-36cd479b6b5-");
+    assert.equal(new URL(request.url).pathname, path.replace(/^\/api\//, "/eapi/"));
+    assert.equal(digest, createHash("md5").update("nobody" + path + "use" + json + "md5forencrypt").digest("hex"));
+    const cipher = createCipheriv("aes-128-ecb", Buffer.from("e82ckenh8dichen8"), null);
+    const expected = Buffer.concat([cipher.update(plain), cipher.final()]).toString("hex").toUpperCase();
+    assert.equal(params, expected);
+    const body = JSON.parse(json);
+    assert.equal(body.e_r, false);
+    assert.deepEqual(Object.fromEntries(request.headers.Cookie.split("; ").map(pair => {
+        const at = pair.indexOf("=");
+        return [decodeURIComponent(pair.slice(0, at)), decodeURIComponent(pair.slice(at + 1))];
+    })), body.header);
+    return body;
+}
 
 function run(operation, params = {}, { session, body, headers = {}, continuation } = {}) {
     assert.ok(manifest.operations.includes(operation));
@@ -15,7 +40,10 @@ function run(operation, params = {}, { session, body, headers = {}, continuation
 }
 
 test("QR challenge polls until a session is issued; the cookie stays out of the page", () => {
-    const challenge = run("account.login", {}, { body: { code: 200, unikey: "test=key" } });
+    const initial = run("account.login");
+    assert.equal(payload(initial.request).type, 3);
+    const challenge = run("account.login", {}, { body: { code: 200, unikey: "test=key" },
+        continuation: initial.continuation });
     assert.equal(challenge.poll.params.key, "test=key");
     assert.equal(challenge.blocks[1].value, "https://music.163.com/login?codekey=test%3Dkey");
     assert.ok(run("account.poll", challenge.poll.params, { body: { code: 802 } }).poll);
@@ -25,7 +53,7 @@ test("QR challenge polls until a session is issued; the cookie stays out of the 
         headers: { "set-cookie": ["OTHER=ignored", "MUSIC_U=opaque_ticket; Path=/; Secure"] }
     });
     assert.equal(result.type, "session");
-    assert.equal(result.value, "opaque_ticket");
+    assert.equal(JSON.parse(result.value).cookies.MUSIC_U, "opaque_ticket");
     assert.ok(!JSON.stringify(result.page).includes("opaque_ticket"));
     assert.equal(run("account.logout").value, null);
     const missing = run("account.poll", challenge.poll.params, { body: { code: 803 } });
@@ -34,16 +62,16 @@ test("QR challenge polls until a session is issued; the cookie stays out of the 
     assert.equal(missing.blocks[1].action.operation, "account.login");
 });
 
-test("confirmed QR login accepts raw API inline cookie formats without exposing the credential", () => {
+test("confirmed QR login accepts inline cookie formats without exposing the credential", () => {
     const cookies = [
         { cookieSet: ["OTHER=ignored; Path=/", "MUSIC_U=inline_ticket; Path=/; HttpOnly"] },
         { cookie: "__csrf=test_csrf; MUSIC_U=inline_ticket; OTHER=ignored" },
         { cookie: ["__csrf=test_csrf", "MUSIC_U=inline_ticket; Path=/"] }
     ];
     for (const cookie of cookies) {
-        const result = run("account.poll", { key: "test-key" }, { body: { code: 803, ...cookie } });
+        const result = run("account.poll", pollParams, { body: { code: 803, ...cookie } });
         assert.equal(result.type, "session");
-        assert.equal(result.value, "inline_ticket");
+        assert.equal(JSON.parse(result.value).cookies.MUSIC_U, "inline_ticket");
         assert.ok(!JSON.stringify(result.page).includes("inline_ticket"));
         assert.ok(result.page.blocks.some(block => block.action?.operation === "account.logout"));
     }
@@ -51,20 +79,20 @@ test("confirmed QR login accepts raw API inline cookie formats without exposing 
 
 test("QR login reports service refusal and never saves a missing or unsafe credential", () => {
     for (const cookie of ["MUSIC_U=", "MUSIC_U=bad\r\nInjected: yes", "OTHER=not_a_credential"]) {
-        const result = run("account.poll", { key: "test-key" }, { body: { code: 803, cookie } });
+        const result = run("account.poll", pollParams, { body: { code: 803, cookie } });
         assert.equal(result.type, "page");
         assert.equal(result.value, undefined);
         assert.equal(result.blocks[1].action.operation, "account.login");
     }
-    const refused = run("account.poll", { key: "test-key" }, { body: { code: 8821, message: "untrusted server text" } });
+    const refused = run("account.poll", pollParams, { body: { code: 8821, message: "untrusted server text" } });
     assert.equal(refused.blocks[0].text, "网易云登录失败（8821）");
     assert.ok(!JSON.stringify(refused).includes("untrusted server text"));
-    const scanned = run("account.poll", { key: "test-key" }, { body: { code: "802" } });
+    const scanned = run("account.poll", pollParams, { body: { code: "802" } });
     assert.ok(scanned.poll);
 });
 
 test("search builds a playable queue and sends authentication only to NetEase", () => {
-    const request = run("catalog.search", { query: "测试" }, { session: "ticket" }).request;
+    const request = run("catalog.search", { query: "测试" }, { session: ticket }).request;
     assert.equal(new URL(request.url).hostname, "music.163.com");
     assert.equal(request.headers.Cookie, "MUSIC_U=ticket");
     assert.equal(new URLSearchParams(request.body).get("s"), "测试");
@@ -84,10 +112,15 @@ test("offline download is separate from streaming, requires authenticated provid
     const params = { trackId: "101" };
     assert.ok(run("ui.open").blocks.some(block => block.type === "offline.library"));
     assert.equal(run("media.download", params).type, "unavailable");
-    const request = run("media.download", params, { session: "ticket" }).request;
-    assert.equal(new URL(request.url).pathname, "/api/song/enhance/download/url/v1");
-    assert.equal(request.headers.Cookie, "MUSIC_U=ticket");
-    const finish = (data, code = 200) => run("media.download", params, { session: "ticket", body: { code, data } });
+    const request = run("media.download", params, { session: ticket }).request;
+    assert.equal(new URL(request.url).pathname, "/eapi/song/enhance/download/url/v1");
+    const download = payload(request);
+    assert.equal(download.id, 101);
+    assert.equal(download.immerseType, "c51");
+    assert.equal(download.level, "standard");
+    assert.equal(download.encodeType, undefined);
+    assert.equal(download.header.MUSIC_U, "ticket");
+    const finish = (data, code = 200) => run("media.download", params, { session: ticket, body: { code, data } });
     const allowed = { id: 101, code: 200, url: "https://m10.music.126.net/authorized.mp3" };
     assert.equal(finish(allowed).type, "download");
     assert.equal(finish(null, 301).type, "unavailable");
@@ -98,7 +131,7 @@ test("offline download is separate from streaming, requires authenticated provid
 
 test("resolve rejects previews and unknown hosts; no account data travels with the stream", () => {
     const valid = { id: 101, code: 200, url: "http://m701.music.126.net/track.mp3", freeTrialInfo: null };
-    const finish = row => run("media.resolve", { trackId: "101" }, { body: { code: 200, data: [row] }, session: "ticket" });
+    const finish = row => run("media.resolve", { trackId: "101" }, { body: { code: 200, data: [row] }, session: ticket });
     assert.deepEqual(finish(valid), { type: "stream", url: "https://m701.music.126.net/track.mp3" });
     assert.throws(() => finish({ ...valid, code: 404 }));
     assert.throws(() => finish({ ...valid, freeTrialInfo: { start: 0, end: 30 } }));
@@ -124,17 +157,17 @@ test("create room seeds the provider queue and selected song within four HTTP re
     const params = { tracks: [{ id: "101", title: "曲一" }, { id: "102", title: "曲二" }], index: 1 };
     const info = { roomId: "room:123", creatorId: 99, roomUsers: [{ userId: 99, nickname: "开房人" }] };
     const request = (last, body) => run("room.create", params, {
-        session: "ticket", body, continuation: last?.continuation
+        session: ticket, body, continuation: last?.continuation
     });
     let step = request();
-    assert.equal(new URL(step.request.url).pathname, "/api/listen/together/room/create");
+    assert.equal(new URL(step.request.url).pathname, "/eapi/listen/together/room/create");
     step = request(step, { code: 200, data: { roomInfo: info } });
-    assert.equal(new URL(step.request.url).pathname, "/api/nuser/account/get");
+    assert.equal(new URL(step.request.url).pathname, "/eapi/w/nuser/account/get");
     step = request(step, { code: 200, profile: { userId: 99 } });
-    const queue = JSON.parse(new URLSearchParams(step.request.body).get("playlistParam"));
+    const queue = JSON.parse(payload(step.request).playlistParam);
     assert.deepEqual(queue.displayList, ["101", "102"]);
     step = request(step, { code: 200 });
-    const command = JSON.parse(new URLSearchParams(step.request.body).get("commandInfo"));
+    const command = JSON.parse(payload(step.request).commandInfo);
     assert.equal(command.commandType, "GOTO");
     assert.equal(command.targetSongId, "102");
     const room = request(step, { code: 200 });
@@ -145,20 +178,20 @@ test("create room seeds the provider queue and selected song within four HTTP re
 test("joining uses a direct invite; room synchronization uses heartbeat and authoritative playback", () => {
     const info = { roomId: "room:123", creatorId: 99, roomUsers: [{ userId: 99, nickname: "开房人" }] };
     const invite = { invite: "https://st.music.163.com/listen-together/share?roomId=room%3A123&inviterId=99&songId=101" };
-    assert.throws(() => run("room.join", { invite: "https://other.com/" }, { session: "ticket" }));
-    const check = run("room.join", invite, { session: "ticket" });
+    assert.throws(() => run("room.join", { invite: "https://other.com/" }, { session: ticket }));
+    const check = run("room.join", invite, { session: ticket });
     assert.match(check.request.url, /\/room\/check$/);
-    const join = run("room.join", invite, { session: "ticket", body: { code: 200, data: { joinable: true } },
+    const join = run("room.join", invite, { session: ticket, body: { code: 200, data: { joinable: true } },
         continuation: check.continuation });
-    assert.equal(new URLSearchParams(join.request.body).get("inviterId"), "99");
-    const joined = run("room.join", invite, { session: "ticket", body: {
+    assert.equal(payload(join.request).inviterId, "99");
+    const joined = run("room.join", invite, { session: ticket, body: {
         code: 200, data: { roomInfo: info }
     }, continuation: join.continuation });
     assert.equal(joined.id, "room:123");
 
     const params = { roomId: "room:123", local: { trackId: "101", positionMs: 5000, playing: true },
         knownTracks: [{ id: "101", title: "曲一", artist: "歌手" }] };
-    const sync = (last, body) => run("room.sync", params, { session: "ticket", body, continuation: last?.continuation });
+    const sync = (last, body) => run("room.sync", params, { session: ticket, body, continuation: last?.continuation });
     const heartbeat = sync();
     assert.match(heartbeat.request.url, /\/heartbeat$/);
     const status = sync(heartbeat, { code: 200 });
@@ -169,12 +202,12 @@ test("joining uses a direct invite; room synchronization uses heartbeat and auth
     } });
     assert.deepEqual(view.playback, { trackId: "101", positionMs: 6000, playing: false, revision: 4 });
     assert.equal(view.inviteUrl, invite.invite);
-    const control = run("room.control", { ...params, action: "pause", trackId: "101" }, { session: "ticket" });
-    const command = JSON.parse(new URLSearchParams(control.request.body).get("commandInfo"));
+    const control = run("room.control", { ...params, action: "pause", trackId: "101" }, { session: ticket });
+    const command = JSON.parse(payload(control.request).commandInfo);
     assert.equal(command.commandType, "PAUSE");
     assert.equal(command.progress, 5000);
-    const leave = run("room.leave", params, { session: "ticket" });
-    assert.equal(run("room.leave", params, { session: "ticket", body: { code: 200 },
+    const leave = run("room.leave", params, { session: ticket });
+    assert.equal(run("room.leave", params, { session: ticket, body: { code: 200 },
         continuation: leave.continuation }).type, "room.closed");
 });
 
@@ -183,7 +216,7 @@ test("room queues retain wrapped track IDs and follow the provider's shuffle ord
         { id: "101", title: "曲一" }, { id: "102", title: "曲二" }, { id: "103", title: "曲三" }
     ] };
     const room = { id: params.roomId, members: [], creator: "99" };
-    const finish = playlist => run("room.sync", params, { session: "ticket", continuation: { step: "playlist", room },
+    const finish = playlist => run("room.sync", params, { session: ticket, continuation: { step: "playlist", room },
         body: { code: 200, data: { playlist } } });
     const ordered = finish({ playMode: "SEQUENCE", displayList: { result: [
         { id: 101 }, { value: "102" }, { songId: { id: 103 } }, { id: 101 }, { id: "invalid" }
@@ -195,4 +228,60 @@ test("room queues retain wrapped track IDs and follow the provider's shuffle ord
             randomList: { result: [{ value: 103 }, 101, { songId: 102 }] } });
         assert.deepEqual(shuffled.tracks.map(track => track.id), ["103", "101", "102"]);
     }
+});
+
+test("EAPI QR login keeps its device and anonymous cookies through polling and saves the confirmed session", () => {
+    const initial = run("account.login");
+    const create = payload(initial.request);
+    assert.equal(new URL(initial.request.url).hostname, "interfacepc.music.163.com");
+    assert.equal(create.type, 3);
+    for (const key of ["osver", "deviceId", "os", "appver", "versioncode", "mobilename", "buildver", "resolution", "__csrf", "channel", "requestId"]) {
+        assert.ok(Object.hasOwn(create.header, key), key);
+    }
+    assert.match(create.header.deviceId, /^[A-F0-9]{52}$/);
+    const challenge = run("account.login", {}, { continuation: initial.continuation,
+        body: { code: 200, data: { unikey: "fake-key" } },
+        headers: { "set-cookie": ["NMTID=guest_nmtid; Path=/", "__csrf=guest_csrf; HttpOnly"] } });
+    const waitingRequest = run("account.poll", challenge.poll.params);
+    const waiting = payload(waitingRequest.request);
+    assert.equal(waiting.type, 3);
+    assert.equal(waiting.header.deviceId, create.header.deviceId);
+    assert.equal(waiting.header.NMTID, "guest_nmtid");
+    assert.equal(waiting.header.__csrf, "guest_csrf");
+    const scanned = run("account.poll", challenge.poll.params, { body: { code: 802 },
+        headers: { "set-cookie": ["NMTID=next_nmtid; Path=/", "MUSIC_A=not_for_the_page; HttpOnly"] } });
+    assert.ok(!JSON.stringify(scanned).includes("not_for_the_page"));
+    assert.equal(payload(run("account.poll", scanned.poll.params).request).header.NMTID, "next_nmtid");
+    const confirmed = run("account.poll", scanned.poll.params, { body: {
+        code: 803, cookie: "MUSIC_U=confirmed_ticket; __csrf=confirmed_csrf; NMTID=confirmed_nmtid"
+    } });
+    const saved = JSON.parse(confirmed.value);
+    assert.equal(saved.device.id, create.header.deviceId);
+    assert.equal(saved.cookies.MUSIC_U, "confirmed_ticket");
+    assert.ok(!JSON.stringify(confirmed.page).includes("confirmed_ticket"));
+    const authenticated = payload(run("room.resume", {}, { session: confirmed.value }).request);
+    assert.equal(authenticated.header.deviceId, create.header.deviceId);
+    assert.equal(authenticated.header.__csrf, "confirmed_csrf");
+    assert.equal(authenticated.header.MUSIC_U, "confirmed_ticket");
+});
+
+test("room mutation failures do not pretend a command or leave succeeded", () => {
+    for (const step of ["command", "seedQueue", "seedCommand", "advance", "heartbeat", "leave"]) {
+        for (const data of [{ success: false }, { result: false }]) {
+            const operation = step === "leave" ? "room.leave" : "room.sync";
+            assert.throws(() => run(operation, { roomId: "room:123" }, {
+                session: ticket, continuation: { step }, body: { code: 200, data }
+            }), /Room service rejected the action/);
+        }
+    }
+});
+
+test("official trailing-slash invitations and existing roomInfo without an inRoom flag work", () => {
+    const params = { invite: "https://st.music.163.com/listen-together/share/?songId=101&roomId=room%3A123&inviterId=99" };
+    const check = run("room.join", params, { session: ticket });
+    assert.equal(payload(check.request).roomId, "room:123");
+    const room = run("room.resume", {}, { session: ticket, continuation: { step: "status" },
+        body: { code: 200, data: { roomInfo: { roomId: "room:123", creatorId: 99, roomUsers: [] } } } });
+    assert.equal(room.type, "room");
+    assert.equal(room.id, "room:123");
 });

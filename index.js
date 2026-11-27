@@ -27,16 +27,16 @@ function account(message, ...buttons) {
     return page("account", "网易云账号", [{ type: "text", text: message }, ...buttons]);
 }
 
-function scan(key, message) {
+function scan(key, message, context) {
     return page("scan", "扫码登录", [
         { type: "text", text: message },
         { type: "qr", label: "网易云音乐登录二维码", value: origin + "/login?codekey=" + encodeURIComponent(key) }
-    ], { poll: { params: { key } } });
+    ], { poll: { params: { key, ...context } } });
 }
 
 function post(path, values, session, continuation = {}) {
     const headers = { "Content-Type": "application/x-www-form-urlencoded" };
-    if (session) headers.Cookie = "MUSIC_U=" + session;
+    if (session) headers.Cookie = "MUSIC_U=" + credentials(session).cookies.MUSIC_U;
     return {
         type: "http",
         request: {
@@ -58,27 +58,6 @@ function json(response) {
 function keyOf(key) {
     if (typeof key !== "string" || !/^[a-zA-Z0-9_=-]{1,200}$/.test(key)) throw new Error("Invalid QR challenge");
     return key;
-}
-
-function loginCookie(response, body) {
-    // The raw QR API can return cookies inline instead of in Set-Cookie.
-    // See nephelesound/yunting, src/session.cpp, Session::poll.
-    const inline = typeof body.cookie === "string" ? [body.cookie]
-        : Array.isArray(body.cookie) ? body.cookie : [];
-    const cookies = [
-        ...(response.headers?.["set-cookie"] ?? []),
-        ...(Array.isArray(body.cookieSet) ? body.cookieSet : []),
-        ...inline
-    ];
-    let value;
-    for (const cookie of cookies) {
-        if (typeof cookie !== "string") continue;
-        for (const pair of cookie.split(";")) {
-            const match = /^MUSIC_U=([^;]*)$/.exec(pair.trim());
-            if (match) value = match[1];
-        }
-    }
-    return typeof value === "string" && /^[a-zA-Z0-9%._~+=/-]{1,4000}$/.test(value) ? value : null;
 }
 
 function trackId(value) {
@@ -131,7 +110,7 @@ function roomIdOf(value) {
 }
 
 function invitation(value) {
-    const link = String(value ?? "").trim();
+    const link = String(value ?? "").trim().replace("/listen-together/share/?", "/listen-together/share?");
     if (!link.startsWith(invitePrefix)) throw new Error("Use a direct NetEase invitation link");
     const query = Object.fromEntries(link.slice(invitePrefix.length).split("&").map(part => {
         const delimiter = part.indexOf("=");
@@ -172,7 +151,7 @@ function roomMenu(session) {
 }
 
 function roomStatus(session) {
-    return post(roomApi + "/status/get", {}, session, { step: "status" });
+    return accountRequest(roomApi + "/status/get", {}, session, { step: "status" });
 }
 
 function position(value) {
@@ -202,7 +181,7 @@ function reportCommand(roomId, targetId, action, local, session, next) {
         playStatus: action === "pause" ? "PAUSE" : "PLAY",
         clientSeq: Date.now()
     };
-    return post(roomApi + "/play/command/report", { roomId, commandInfo: JSON.stringify(commandInfo) },
+    return accountRequest(roomApi + "/play/command/report", { roomId, commandInfo: JSON.stringify(commandInfo) },
         session, next);
 }
 
@@ -212,13 +191,13 @@ function roomStep(operation, params, session, response, state) {
     if (!response) switch (operation) {
         case "room.create":
             if (!Array.isArray(params.tracks) || !params.tracks[params.index]) throw new Error("Choose a track first");
-            return post(roomApi + "/room/create", { refer: "songplay_more" }, session, { step: "create" });
+            return accountRequest(roomApi + "/room/create", { refer: "songplay_more" }, session, { step: "create" });
         case "room.join":
-            return post(roomApi + "/room/check", { roomId: invitation(params.invite).roomId }, session, { step: "joinCheck" });
+            return accountRequest(roomApi + "/room/check", { roomId: invitation(params.invite).roomId }, session, { step: "joinCheck" });
         case "room.sync":
             if (params.local?.trackId && !params.local.previousTrackId) {
-                return post(roomApi + "/heartbeat", {
-                    roomId: roomIdOf(params.roomId), songId: trackId(params.local.trackId),
+                return accountRequest(roomApi + "/heartbeat", {
+                    roomId: roomIdOf(params.roomId), songId: Number(trackId(params.local.trackId)),
                     playStatus: params.local.playing ? "PLAY" : "PAUSE", progress: position(params.local.positionMs)
                 }, session, { step: "heartbeat" });
             }
@@ -229,7 +208,7 @@ function roomStep(operation, params, session, response, state) {
             return reportCommand(roomIdOf(params.roomId), trackId(params.trackId), params.action, params.local,
                 session, { step: "command" });
         case "room.leave":
-            return post(roomApi + "/end/v2", { roomId: roomIdOf(params.roomId) }, session, { step: "leave" });
+            return accountRequest(roomApi + "/end/v2", { roomId: roomIdOf(params.roomId) }, session, { step: "leave" });
         default:
             throw new Error("Unsupported room operation");
     }
@@ -239,10 +218,14 @@ function roomStep(operation, params, session, response, state) {
         if (state.step === "heartbeat") return roomStatus(session);
         throw new Error("Room service rejected the request");
     }
+    if (["seedQueue", "seedCommand", "command", "advance", "leave", "heartbeat"].includes(state.step) &&
+        (body.data?.success === false || body.data?.result === false)) {
+        throw new Error("Room service rejected the action");
+    }
     switch (state.step) {
         case "create": {
             const room = roomDescription(body.data?.roomInfo);
-            return post("/api/nuser/account/get", {}, session, { step: "seedAccount", room });
+            return accountRequest("/api/w/nuser/account/get", {}, session, { step: "seedAccount", room });
         }
         case "seedAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
@@ -251,7 +234,7 @@ function roomStep(operation, params, session, response, state) {
                 commandType: "REPLACE", version: [{ userId, version: 1 }],
                 anchorSongId: "", anchorPosition: -1, randomList: ids, displayList: ids
             };
-            return post(roomApi + "/sync/list/command/report", {
+            return accountRequest(roomApi + "/sync/list/command/report", {
                 roomId: state.room.id, playlistParam: JSON.stringify(playlistParam)
             }, session, { step: "seedQueue", room: state.room });
         }
@@ -262,7 +245,7 @@ function roomStep(operation, params, session, response, state) {
             return roomView(state.room);
         case "joinCheck":
             if (body.data?.joinable !== true) throw new Error("Room is not open");
-            return post(roomApi + "/play/invitation/accept", { ...invitation(params.invite), refer: "inbox_invite" },
+            return accountRequest(roomApi + "/play/invitation/accept", { ...invitation(params.invite), refer: "inbox_invite" },
                 session, { step: "join" });
         case "join":
             {
@@ -274,20 +257,22 @@ function roomStep(operation, params, session, response, state) {
         case "heartbeat":
             return roomStatus(session);
         case "status": {
-            const info = body.data?.inRoom ? body.data.roomInfo : null;
-            if (!info) return operation === "room.resume"
+            const info = body.data?.roomInfo;
+            const active = body.data?.inRoom !== false && info?.roomId;
+            if (!active) return operation === "room.resume"
                 ? page("noRoom", "一起听", [{ type: "text", text: "没有正在进行的房间。" }])
                 : { type: "room.closed" };
             const room = roomDescription(info);
             if (params.roomId && room.id !== params.roomId) return { type: "room.closed" };
             if (operation === "room.resume") return roomView(room);
-            return post(roomApi + "/sync/playlist/get", { roomId: room.id }, session, { step: "playlist", room });
+            return accountRequest(roomApi + "/sync/playlist/get", { roomId: room.id }, session, { step: "playlist", room });
         }
         case "playlist": {
             const playback = playbackOf(body.data?.playCommand);
             const playlist = body.data?.playlist;
             const random = /RANDOM|SHUFFLE/i.test(String(playlist?.playMode ?? ""));
-            const list = playlist?.[random ? "randomList" : "displayList"]?.result ?? [];
+            const queue = playlist?.[random ? "randomList" : "displayList"];
+            const list = Array.isArray(queue) ? queue : queue?.result ?? [];
             const ids = [...new Set(list.map(value => roomTrackId(value)).filter(Boolean))];
             if (playback && !ids.includes(playback.trackId)) ids.unshift(playback.trackId);
             if (!ids.length) return roomView(state.room);
@@ -336,7 +321,7 @@ function roomTrackId(value, depth = 0) {
 function roomTracks(room, ids, playback, known, session) {
     const byId = new Map((known ?? []).map(track => [track.id, track]));
     if (ids.every(id => byId.has(id))) return roomView(room, ids.map(id => byId.get(id)), playback);
-    return post("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id }))) }, session,
+    return accountRequest("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id }))) }, session,
         { step: "details", room, ids, playback });
 }
 
@@ -346,22 +331,30 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         case "ui.open":
             return home(session);
         case "account.login": {
-            if (!response) return post("/api/login/qrcode/unikey", { type: 1 });
+            if (!response) {
+                const device = newDevice();
+                return eapi("/api/login/qrcode/unikey", { type: 3 }, { device, cookies: {} }, { device });
+            }
             const body = json(response);
-            if (body.code !== 200) throw new Error("QR challenge unavailable");
-            return scan(keyOf(body.unikey), "用网易云音乐扫码");
+            if (Number(body.code) !== 200) throw new Error("QR challenge unavailable");
+            const context = scanContext(continuation.device, responseCookies(response, body));
+            return scan(keyOf(body.unikey ?? body.data?.unikey), "用网易云音乐扫码", context);
         }
         case "account.poll": {
             const key = keyOf(params.key);
-            if (!response) return post("/api/login/qrcode/client/login", { key, type: 1 });
+            const context = scanContext(params.device, params.cookies);
+            if (!response) return eapi("/api/login/qrcode/client/login", { key, type: 3 }, context);
             const body = json(response);
+            const cookies = responseCookies(response, body, context.cookies);
+            const next = scanContext(context.device, cookies);
             switch (Number(body.code)) {
                 case 800: return account("二维码已过期", action("重新生成", "account.login"));
-                case 801: return scan(key, "用网易云音乐扫码");
-                case 802: return scan(key, "在手机上确认登录");
+                case 801: return scan(key, "用网易云音乐扫码", next);
+                case 802: return scan(key, "在手机上确认登录", next);
                 case 803: {
-                    const value = loginCookie(response, body);
-                    if (!value) return account("登录未完成，请重试", action("重新登录", "account.login"));
+                    const token = cookies.MUSIC_U;
+                    if (!token) return account("登录未完成，请重试", action("重新登录", "account.login"));
+                    const value = JSON.stringify({ device: context.device, cookies });
                     return { type: "session", value, page: home(value) };
                 }
                 default: {
@@ -408,7 +401,9 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         case "media.download": {
             if (!session) return { type: "unavailable" };
             const id = trackId(params.trackId);
-            if (!response) return post("/api/song/enhance/download/url/v1", { id, level: "standard" }, session);
+            if (!response) return accountRequest("/api/song/enhance/download/url/v1", {
+                id: Number(id), level: "standard", immerseType: "c51"
+            }, session);
             const body = json(response);
             const item = body.data;
             if (body.code !== 200 || item?.code !== 200 || String(item.id) !== id ||
