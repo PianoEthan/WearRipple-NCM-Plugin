@@ -3,6 +3,7 @@
   "id": "dev.wearripple.netease",
   "name": "网易云音乐",
   "version": "0.5.0",
+  "author": "ark2242",
   "accountSession": true,
   "menuIcon": "menu-icon.svg",
   "icon": "icon.svg",
