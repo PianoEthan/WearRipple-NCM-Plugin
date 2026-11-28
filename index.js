@@ -355,7 +355,7 @@ function playbackOf(command) {
         trackId: trackId(command.targetSongId),
         positionMs: position(command.progress),
         playing: status === "PLAY" || status === "PLAYING" ||
-            (!status && ["PLAY", "NEXT", "PREV", "GOTO"].includes(String(command.commandType).toUpperCase())),
+            (!status && ["PLAY", "NEXT", "PREV", "GOTO", "PROGRESS"].includes(String(command.commandType).toUpperCase())),
         revision: Math.max(0, Math.trunc(Number(command.serverSeq) || 0))
     };
 }
