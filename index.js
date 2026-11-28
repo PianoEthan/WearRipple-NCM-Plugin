@@ -452,8 +452,8 @@ function roomStep(operation, params, session, response, state) {
     }
     const body = json(response);
     if (body.code !== 200) {
-        if (body.code === 301 && operation === "room.sync") return { type: "room.closed" };
         if (state.step === "heartbeat") return roomStatus(session);
+        if (body.code === 301 && operation === "room.sync") return { type: "room.closed", reason: `sync_301_${state.step}` };
         throw new Error("Room service rejected the request");
     }
     if (["seedQueue", "seedCommand", "command", "advance", "leave", "heartbeat", "queueDone"].includes(state.step) &&
@@ -628,9 +628,9 @@ function roomStep(operation, params, session, response, state) {
             const active = body.data?.inRoom !== false && info?.roomId;
             if (!active) return operation === "room.resume"
                 ? page("noRoom", "一起听", [{ type: "text", text: "没有正在进行的房间。" }])
-                : { type: "room.closed" };
+                : { type: "room.closed", reason: body.data?.inRoom === false ? "status_not_in_room" : "status_no_room" };
             const room = roomDescription(info);
-            if (params.roomId && room.id !== params.roomId) return { type: "room.closed" };
+            if (params.roomId && room.id !== params.roomId) return { type: "room.closed", reason: "room_mismatch" };
             if (room.creator && globalThis.wrHost?.http && !cachedUserId(session)) {
                 const acct = safeJson(globalThis.wrHost.http(accountRequest("/api/w/nuser/account/get", {}, session).request));
                 const uid = acct?.profile?.userId ?? acct?.account?.id;

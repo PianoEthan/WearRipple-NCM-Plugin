@@ -284,6 +284,21 @@ test("room mutation failures do not pretend a command or leave succeeded", () =>
     }
 });
 
+test("heartbeat failure including 301 falls back to room status instead of closing the room", () => {
+    const sync = run("room.sync", {
+        roomId: "room:123",
+        local: { trackId: "101", positionMs: 5000, playing: true }
+    }, { session: ticket });
+    assert.equal(sync.continuation.step, "heartbeat");
+    const fallback = run("room.sync", { roomId: "room:123" }, {
+        session: ticket,
+        continuation: sync.continuation,
+        body: { code: 301, message: "heartbeat rejected" }
+    });
+    assert.equal(fallback.continuation.step, "status");
+    assert.equal(new URL(fallback.request.url).pathname, "/eapi/listen/together/status/get");
+});
+
 test("official trailing-slash invitations and existing roomInfo without an inRoom flag work", () => {
     const params = { invite: "https://st.music.163.com/listen-together/share/?songId=101&roomId=room%3A123&inviterId=99" };
     const check = run("room.join", params, { session: ticket });
