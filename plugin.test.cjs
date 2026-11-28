@@ -96,9 +96,15 @@ test("search builds a playable queue and sends authentication only to NetEase", 
     assert.equal(new URL(request.url).hostname, "music.163.com");
     assert.equal(request.headers.Cookie, "MUSIC_U=ticket");
     assert.equal(new URLSearchParams(request.body).get("s"), "测试");
-    const page = run("catalog.search", { query: "测试" }, { body: {
+    const details = run("catalog.search", { query: "测试" }, { body: {
         code: 200, result: { songs: [{ id: 101, name: "曲甲", artists: [{ name: "乐队" }] },
             { id: 102, name: "曲乙", artists: [] }] }
+    } });
+    assert.equal(new URL(details.request.url).pathname, "/eapi/v3/song/detail");
+    assert.deepEqual(JSON.parse(payload(details.request).c), [{ id: 101 }, { id: 102 }]);
+    const page = run("catalog.search", { query: "测试" }, { continuation: details.continuation, body: {
+        code: 200, songs: [{ id: 101, name: "曲甲", ar: [{ name: "乐队" }], al: { picUrl: "http://p2.music.126.net/cover.jpg" } },
+            { id: 102, name: "曲乙", ar: [], al: { picUrl: "https://p1.music.126.net/other.jpg" } }]
     } });
     const { operation, params } = page.blocks[1].action;
     const track = run(operation, params);
@@ -106,6 +112,8 @@ test("search builds a playable queue and sends authentication only to NetEase", 
     const play = run(track.edgeAction.action.operation, track.edgeAction.action.params);
     assert.deepEqual(play.tracks.map(track => track.id), ["101", "102"]);
     assert.equal(play.index, 1);
+    assert.equal(play.tracks[0].artwork, "https://p2.music.126.net/cover.jpg?param=512y512");
+    assert.equal(play.tracks[1].artwork, "https://p1.music.126.net/other.jpg?param=512y512");
 });
 
 test("offline download is separate from streaming, requires authenticated provider approval", () => {
@@ -284,4 +292,35 @@ test("official trailing-slash invitations and existing roomInfo without an inRoo
         body: { code: 200, data: { roomInfo: { roomId: "room:123", creatorId: 99, roomUsers: [] } } } });
     assert.equal(room.type, "room");
     assert.equal(room.id, "room:123");
+});
+
+
+test("stream resolution carries the complete signed-in EAPI context and accepts approved VIP audio", () => {
+    const initial = run("media.resolve", { trackId: "101" }, { session: ticket });
+    assert.equal(new URL(initial.request.url).pathname, "/eapi/song/enhance/player/url/v1");
+    const request = payload(initial.request);
+    assert.equal(request.ids, "[101]");
+    assert.equal(request.level, "standard");
+    assert.equal(request.encodeType, "flac");
+    assert.equal(request.header.deviceId, device.id);
+    assert.equal(request.header.MUSIC_U, "ticket");
+    assert.equal(request.header.__csrf, "fake_csrf");
+    assert.equal(request.header.NMTID, "fake_nmtid");
+    const allowed = run("media.resolve", { trackId: "101" }, { session: ticket, body: {
+        code: 200, data: [{ id: 101, code: 200, fee: 1, url: "https://m801.music.126.net/vip.flac", freeTrialInfo: null }]
+    } });
+    assert.deepEqual(allowed, { type: "stream", url: "https://m801.music.126.net/vip.flac" });
+    assert.throws(() => run("media.resolve", { trackId: "101" }, { session: ticket, body: {
+        code: 200, data: [{ id: 101, code: -110, fee: 1, url: null }]
+    } }));
+});
+
+test("room song details retain album artwork without granting other image origins", () => {
+    const finish = url => run("room.sync", { roomId: "room:123" }, { session: ticket,
+        continuation: { step: "details", room: { id: "room:123", members: [] }, ids: ["101"] },
+        body: { code: 200, songs: [{ id: 101, name: "Song", al: { picUrl: url } }] }
+    });
+    assert.equal(finish("http://p3.music.126.net/album.jpg").tracks[0].artwork,
+        "https://p3.music.126.net/album.jpg?param=512y512");
+    assert.equal(finish("https://other.example.com/album.jpg").tracks[0].artwork, undefined);
 });

@@ -66,12 +66,21 @@ function trackId(value) {
     return id;
 }
 
+function artworkOf(song) {
+    const value = song?.al?.picUrl ?? song?.album?.picUrl;
+    if (typeof value !== "string") return undefined;
+    const url = value.replace(/^http:/, "https:");
+    return /^https:\/\/p[1-4]\.music\.126\.net\//.test(url)
+        ? url.split("?", 1)[0] + "?param=512y512" : undefined;
+}
+
 function searchPage(body, query, offset) {
     if (body.code !== 200) throw new Error("Search failed");
     const tracks = (body.result?.songs ?? []).slice(0, pageSize).map(song => ({
         id: trackId(song.id),
         title: String(song.name || "未知曲目").slice(0, 80),
-        artist: (song.artists ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160)
+        artist: (song.artists ?? song.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
+        artwork: artworkOf(song)
     }));
     const blocks = tracks.map(({ title, artist }, index) => ({
         ...action(title, "catalog.track", { tracks, index }),
@@ -296,7 +305,8 @@ function roomStep(operation, params, session, response, state) {
                 const song = byId.get(id);
                 return {
                     id, title: String(song?.name || "曲目 " + id).slice(0, 80),
-                    artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160)
+                    artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
+                    artwork: artworkOf(song)
                 };
             });
             return roomView(state.room, tracks, state.playback);
@@ -373,7 +383,20 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             const offset = Number(params.offset ?? 0);
             if (!Number.isInteger(offset) || offset < 0 || offset > 990) throw new Error("Invalid page");
             if (!response) return post("/api/search/get", { s: query, type: 1, limit: pageSize, offset }, session);
-            return searchPage(json(response), query, offset);
+            const body = json(response);
+            if (continuation?.step === "searchDetails") {
+                if (body.code !== 200) throw new Error("Song details unavailable");
+                const byId = new Map((body.songs ?? []).map(song => [String(song.id), song]));
+                const songs = continuation.songs.map(song => byId.get(String(song.id)) ?? song);
+                return searchPage({ code: 200, result: { songs, songCount: continuation.songCount } }, query, offset);
+            }
+            if (body.code !== 200) throw new Error("Search failed");
+            const songs = (body.result?.songs ?? []).slice(0, pageSize);
+            if (!songs.length) return searchPage(body, query, offset);
+            return accountRequest("/api/v3/song/detail", {
+                c: JSON.stringify(songs.map(song => ({ id: Number(trackId(song.id)) })))
+            }, session, { step: "searchDetails", songCount: body.result.songCount,
+                songs: songs.map(song => ({ id: song.id, name: song.name, artists: song.artists })) });
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
@@ -388,8 +411,8 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         }
         case "media.resolve": {
             const id = trackId(params.trackId);
-            if (!response) return post("/api/song/enhance/player/url/v1", {
-                ids: "[" + id + "]", level: "standard", encodeType: "mp3"
+            if (!response) return accountRequest("/api/song/enhance/player/url/v1", {
+                ids: "[" + id + "]", level: "standard", encodeType: "flac"
             }, session);
             const body = json(response);
             const item = body.data?.find(row => String(row.id) === id);
