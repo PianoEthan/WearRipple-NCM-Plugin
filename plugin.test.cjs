@@ -706,4 +706,17 @@ test("wrHost fast path uses native crypto, parallel httpAll, and userId cache ac
     })));
     assert.deepEqual(queueRes, { type: "queued", trackId: "303" });
     assert.ok(!seenPaths.includes("/eapi/w/nuser/account/get"));
+
+    // room.control supports progress command with exact positionMs
+    const progressSandbox = vm.createContext({});
+    source.runInContext(progressSandbox);
+    const progressCmd = JSON.parse(JSON.stringify(progressSandbox.wearRipple({
+        operation: "room.control",
+        params: { roomId: "room:123", action: "progress", trackId: "101", local: { trackId: "101", positionMs: 42500, playing: true } },
+        session: ticket
+    })));
+    const parsedCmd = JSON.parse(payload(progressCmd.request).commandInfo);
+    assert.equal(parsedCmd.commandType, "PROGRESS");
+    assert.equal(parsedCmd.progress, 42500);
+    assert.equal(parsedCmd.playStatus, "PLAY");
 });

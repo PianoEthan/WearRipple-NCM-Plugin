@@ -270,9 +270,11 @@ function roomDescription(info) {
     };
 }
 
-function roomView(room, tracks = [], playback = null) {
+function roomView(room, tracks = [], playback = null, session = null) {
     const result = { type: "room", id: room.id, title: "网易云一起听", members: room.members, tracks };
     if (room.memberProfiles) result.memberProfiles = room.memberProfiles;
+    const uid = session ? cachedUserId(session) : null;
+    if (room.creator && uid && room.creator === uid) result.isHost = true;
     if (playback) {
         result.playback = playback;
         if (room.creator) result.inviteUrl = invitePrefix + "roomId=" + encodeURIComponent(room.id) +
@@ -358,14 +360,45 @@ function playbackOf(command) {
     };
 }
 
+function seedPlaylistRequest(room, userId, params) {
+    const allIds = [...new Set(params.tracks.map(track => trackId(track.id)))];
+    const selectedId = trackId(params.tracks[params.index].id);
+    const selectedPos = allIds.indexOf(selectedId);
+    const start = selectedPos >= 10 ? Math.max(0, selectedPos - 2) : 0;
+    const ids = allIds.slice(start, start + 10);
+    if (!ids.includes(selectedId)) ids.unshift(selectedId);
+    const byId = new Map(params.tracks.map(track => [trackId(track.id), track]));
+    const tracks = ids.map(id => byId.get(id)).filter(Boolean).map(track => ({
+        id: trackId(track.id),
+        title: String(track.title || "未知曲目").slice(0, 80),
+        artist: String(track.artist || "").slice(0, 160),
+        ...(track.artwork ? { artwork: track.artwork } : {})
+    }));
+    const seedLocal = params.local
+        ? { trackId: selectedId, positionMs: position(params.local.positionMs), playing: params.local.playing !== false }
+        : null;
+    const playlistParam = {
+        commandType: "REPLACE", version: [{ userId, version: 1 }],
+        anchorSongId: "", anchorPosition: -1, randomList: ids, displayList: ids
+    };
+    return {
+        playlistParam,
+        continuation: { step: "seedQueue", room, tracks, selectedId, seedLocal }
+    };
+}
+
 function reportCommand(roomId, targetId, actionName, local, session, next) {
-    if (!["play", "pause", "select"].includes(actionName)) throw new Error("Unknown room action");
+    const commandMap = { play: "PLAY", pause: "PAUSE", select: "GOTO", progress: "PROGRESS" };
+    const commandType = commandMap[actionName];
+    if (!commandType) throw new Error("Unknown room action");
+    const sameTrack = !local?.trackId || trackId(local.trackId) === targetId;
     const commandInfo = {
-        commandType: actionName === "select" ? "GOTO" : actionName.toUpperCase(),
+        commandType,
         targetSongId: targetId,
         formerSongId: local?.trackId ? trackId(local.trackId) : "-1",
-        progress: actionName === "select" || local?.trackId !== targetId ? 0 : position(local.positionMs),
-        playStatus: actionName === "pause" ? "PAUSE" : "PLAY",
+        progress: local && sameTrack ? position(local.positionMs) : 0,
+        playStatus: actionName === "pause" || ((actionName === "progress" || actionName === "select") && local?.playing === false)
+            ? "PAUSE" : "PLAY",
         clientSeq: Date.now()
     };
     return accountRequest(roomApi + "/play/command/report", { roomId, commandInfo: JSON.stringify(commandInfo) },
@@ -430,24 +463,22 @@ function roomStep(operation, params, session, response, state) {
     switch (state.step) {
         case "create": {
             const room = roomDescription(body.data?.roomInfo);
+            const cachedUid = globalThis.wrHost?.http ? cachedUserId(session) : null;
+            if (cachedUid) {
+                const req = seedPlaylistRequest(room, cachedUid, params);
+                return accountRequest(roomApi + "/sync/list/command/report", {
+                    roomId: room.id, playlistParam: JSON.stringify(req.playlistParam)
+                }, session, req.continuation);
+            }
             return accountRequest("/api/w/nuser/account/get", {}, session, { step: "seedAccount", room });
         }
         case "seedAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
             cacheUserId(session, userId);
-            const allIds = [...new Set(params.tracks.map(track => trackId(track.id)))];
-            const selectedId = trackId(params.tracks[params.index].id);
-            const selectedPos = allIds.indexOf(selectedId);
-            const start = selectedPos >= 10 ? Math.max(0, selectedPos - 2) : 0;
-            const ids = allIds.slice(start, start + 10);
-            if (!ids.includes(selectedId)) ids.unshift(selectedId);
-            const playlistParam = {
-                commandType: "REPLACE", version: [{ userId, version: 1 }],
-                anchorSongId: "", anchorPosition: -1, randomList: ids, displayList: ids
-            };
+            const req = seedPlaylistRequest(state.room, userId, params);
             return accountRequest(roomApi + "/sync/list/command/report", {
-                roomId: state.room.id, playlistParam: JSON.stringify(playlistParam)
-            }, session, { step: "seedQueue", room: state.room });
+                roomId: state.room.id, playlistParam: JSON.stringify(req.playlistParam)
+            }, session, req.continuation);
         }
         case "playlistAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
@@ -529,11 +560,54 @@ function roomStep(operation, params, session, response, state) {
         }
         case "queueDone":
             return { type: "queued", trackId: trackId(params.trackId) };
-        case "seedQueue":
-            return reportCommand(state.room.id, trackId(params.tracks[params.index].id), "select", null,
-                session, { step: "seedCommand", room: state.room });
-        case "seedCommand":
-            return roomView(state.room);
+        case "seedQueue": {
+            const selectedId = state.selectedId ?? trackId(params.tracks[params.index].id);
+            return reportCommand(state.room.id, selectedId, "select", state.seedLocal ?? null,
+                session, {
+                    step: "seedCommand",
+                    room: state.room,
+                    tracks: state.tracks ?? [],
+                    selectedId,
+                    seedLocal: state.seedLocal ?? null
+                });
+        }
+        case "seedCommand": {
+            if (!globalThis.wrHost?.http) return roomView(state.room);
+            const initialPos = position(state.seedLocal?.positionMs);
+            const initialPlaying = state.seedLocal?.playing !== false;
+            if (initialPos > 0) {
+                safeJson(globalThis.wrHost.http(reportCommand(
+                    state.room.id,
+                    state.selectedId,
+                    "progress",
+                    { trackId: state.selectedId, positionMs: initialPos, playing: initialPlaying },
+                    session,
+                    {}
+                ).request));
+            }
+            safeJson(globalThis.wrHost.http(accountRequest(roomApi + "/heartbeat", {
+                roomId: state.room.id,
+                songId: Number(state.selectedId),
+                playStatus: initialPlaying ? "PLAY" : "PAUSE",
+                progress: initialPos
+            }, session).request));
+            const syncRes = safeJson(globalThis.wrHost.http(
+                accountRequest(roomApi + "/sync/playlist/get", { roomId: state.room.id }, session).request
+            ));
+            const remotePlayback = syncRes?.code === 200 ? playbackOf(syncRes.data?.playCommand) : null;
+            const playback = remotePlayback
+                ? {
+                    ...remotePlayback,
+                    ...(initialPos > 0 && remotePlayback.positionMs === 0 ? { positionMs: initialPos } : {})
+                }
+                : {
+                    trackId: state.selectedId,
+                    positionMs: initialPos,
+                    playing: initialPlaying,
+                    revision: 0
+                };
+            return roomView(state.room, state.tracks, playback, session);
+        }
         case "joinCheck":
             if (body.data?.joinable !== true) throw new Error("Room is not open");
             return accountRequest(roomApi + "/play/invitation/accept", { ...invitation(params.invite), refer: "inbox_invite" },
@@ -541,6 +615,9 @@ function roomStep(operation, params, session, response, state) {
         case "join": {
             const room = roomDescription(body.data?.roomInfo);
             if (room.id !== invitation(params.invite).roomId) throw new Error("Unexpected room");
+            if (globalThis.wrHost?.http) {
+                return accountRequest(roomApi + "/sync/playlist/get", { roomId: room.id }, session, { step: "playlist", room });
+            }
             return roomView(room);
         }
         case "command":
@@ -554,7 +631,12 @@ function roomStep(operation, params, session, response, state) {
                 : { type: "room.closed" };
             const room = roomDescription(info);
             if (params.roomId && room.id !== params.roomId) return { type: "room.closed" };
-            if (operation === "room.resume") return roomView(room);
+            if (room.creator && globalThis.wrHost?.http && !cachedUserId(session)) {
+                const acct = safeJson(globalThis.wrHost.http(accountRequest("/api/w/nuser/account/get", {}, session).request));
+                const uid = acct?.profile?.userId ?? acct?.account?.id;
+                if (uid) cacheUserId(session, trackId(uid));
+            }
+            if (operation === "room.resume" && !globalThis.wrHost?.http) return roomView(room);
             return accountRequest(roomApi + "/sync/playlist/get", { roomId: room.id }, session, { step: "playlist", room });
         }
         case "playlist": {
@@ -565,7 +647,7 @@ function roomStep(operation, params, session, response, state) {
             const list = Array.isArray(queue) ? queue : queue?.result ?? [];
             const ids = [...new Set(list.map(value => roomTrackId(value)).filter(Boolean))];
             if (playback && !ids.includes(playback.trackId)) ids.unshift(playback.trackId);
-            if (!ids.length) return roomView(state.room);
+            if (!ids.length) return roomView(state.room, [], playback, session);
             const start = playback ? Math.max(0, ids.indexOf(playback.trackId) - 4) : 0;
             const visible = ids.slice(start, start + 10);
             const local = params.local;
@@ -590,7 +672,7 @@ function roomStep(operation, params, session, response, state) {
                     artwork: artworkOf(song)
                 };
             });
-            return roomView(state.room, tracks, state.playback);
+            return roomView(state.room, tracks, state.playback, session);
         }
         case "leave":
             return { type: "room.closed" };
@@ -611,7 +693,7 @@ function roomTrackId(value, depth = 0) {
 
 function roomTracks(room, ids, playback, known, session) {
     const byId = new Map((known ?? []).map(track => [track.id, track]));
-    if (ids.every(id => byId.has(id))) return roomView(room, ids.map(id => byId.get(id)), playback);
+    if (ids.every(id => byId.has(id))) return roomView(room, ids.map(id => byId.get(id)), playback, session);
     return accountRequest("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id }))) }, session,
         { step: "details", room, ids, playback });
 }
