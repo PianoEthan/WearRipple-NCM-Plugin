@@ -612,7 +612,7 @@ test("wrHost fast path uses native crypto, parallel httpAll, and userId cache ac
             if (path === "/eapi/v3/discovery/recommend/songs") {
                 return { status: 200, headers: {}, body: JSON.stringify({ code: 200, data: { dailySongs: [{ id: 1, name: "Daily", al: { picUrl: "http://p1.music.126.net/daily.jpg" } }] } }) };
             }
-            if (path === "/eapi/record/recent/song") {
+            if (path === "/eapi/play-record/song/list") {
                 return {
                     status: 200, headers: {}, body: JSON.stringify({
                         code: 200,

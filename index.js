@@ -689,7 +689,7 @@ function fastHomeFeed(session) {
     const round1Reqs = [
         accountRequest("/api/v1/discovery/recommend/resource", {}, session).request,
         accountRequest("/api/v3/discovery/recommend/songs", {}, session).request,
-        accountRequest("/api/record/recent/song", { limit: 20 }, session).request,
+        accountRequest("/api/play-record/song/list", { limit: 20 }, session).request,
         uid
             ? accountRequest("/api/user/playlist", { uid, offset: 0, limit: 10 }, session).request
             : accountRequest("/api/w/nuser/account/get", {}, session).request
@@ -945,7 +945,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const rawPid = String(params.playlistId ?? params.id ?? "").trim();
             if (rawPid === "history") {
                 if (!session) throw new Error("Sign-in required");
-                if (!response) return accountRequest("/api/record/recent/song", { limit: 100 }, session, { step: "recentSongs" });
+                if (!response) return accountRequest("/api/play-record/song/list", { limit: 50 }, session, { step: "recentSongs" });
                 const body = json(response);
                 if (body.code !== 200) throw new Error("Recent songs unavailable");
                 const rows = body.data?.list ?? body.list ?? [];
