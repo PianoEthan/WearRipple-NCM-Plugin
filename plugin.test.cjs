@@ -312,6 +312,10 @@ test("stream resolution carries the complete signed-in EAPI context and accepts 
         code: 200, data: [{ id: 101, code: 200, fee: 1, url: "https://m801.music.126.net/vip.flac", freeTrialInfo: null }]
     } });
     assert.deepEqual(allowed, { type: "stream", url: "https://m801.music.126.net/vip.flac" });
+    const m7Resolved = run("media.resolve", { trackId: "28364361" }, { body: {
+        code: 200, data: [{ id: 28364361, code: 200, fee: 8, url: "http://m7.music.126.net/track.mp3", freeTrialInfo: null }]
+    } });
+    assert.deepEqual(m7Resolved, { type: "stream", url: "https://m7.music.126.net/track.mp3" });
     assert.throws(() => run("media.resolve", { trackId: "101" }, { session: ticket, body: {
         code: 200, data: [{ id: 101, code: -110, fee: 1, url: null }]
     } }));
@@ -333,11 +337,13 @@ test("player menu declares native download and quality actions for the current t
     const menu = run("player.menu", { trackId: "123", track, options: { level: "lossless" } });
     assert.equal(menu.blocks[0].type, "offline.track");
     assert.deepEqual(menu.blocks[0].track, track);
-    assert.equal(menu.blocks[1].icon, "quality");
+    assert.equal(menu.blocks[1].icon, "quality:lossless");
     assert.equal(menu.blocks[1].action.operation, "player.quality");
     assert.equal(menu.blocks[1].label, "音质：无损");
     const cached = run("player.menu", { trackId: "123", track, cached: true });
-    assert.equal(cached.blocks.length, 1);
+    assert.equal(cached.blocks.length, 2);
+    assert.equal(cached.blocks[0].type, "offline.track");
+    assert.equal(cached.blocks[1].icon, "quality:standard");
     assert.throws(() => run("player.menu", { trackId: "456", track }));
 });
 
@@ -353,4 +359,202 @@ test("quality selection produces public preferences and authenticates requests a
         assert.equal(payload(request.request).level, "lossless");
     }
     assert.throws(() => run("player.configure", { level: "bogus" }));
+});
+
+test("0.5.0 manifest exposes icons and host-native feed/playlist/account/search contracts", () => {
+    assert.equal(manifest.version, "0.5.0");
+    assert.equal(manifest.menuIcon, "menu-icon.svg");
+    assert.equal(manifest.icon, "icon.svg");
+
+    assert.deepEqual(run("account.get").signedIn, false);
+    const acctReq = run("account.get", {}, { session: ticket });
+    assert.equal(new URL(acctReq.request.url).pathname, "/eapi/w/nuser/account/get");
+    const acct = run("account.get", {}, {
+        session: ticket,
+        body: { code: 200, profile: { userId: 7, nickname: "云村用户", signature: "热爱音乐", avatarUrl: "http://p1.music.126.net/a.jpg" } }
+    });
+    assert.deepEqual(acct, {
+        type: "account",
+        signedIn: true,
+        name: "云村用户",
+        subtitle: "热爱音乐",
+        avatar: "https://p1.music.126.net/a.jpg?param=256y256"
+    });
+
+    const home1 = run("feed.home", {}, { session: ticket });
+    assert.equal(new URL(home1.request.url).pathname, "/eapi/v1/discovery/recommend/resource");
+    const home2 = run("feed.home", {}, {
+        session: ticket,
+        continuation: home1.continuation,
+        body: {
+            code: 200,
+            recommend: [
+                { id: 3136952023, name: "私人雷达", picUrl: "http://p2.music.126.net/generic-radar.jpg", trackCount: 50, copywriter: "云音乐私人雷达" },
+                { id: 1001, name: "私人歌单", picUrl: "http://p2.music.126.net/pl.jpg", trackCount: 25, copywriter: "每日优选" }
+            ]
+        }
+    });
+    assert.equal(new URL(home2.request.url).pathname, "/eapi/v3/discovery/recommend/songs");
+    const home3 = run("feed.home", {}, {
+        session: ticket,
+        continuation: home2.continuation,
+        body: {
+            code: 200,
+            data: { dailySongs: [{ id: 801, name: "日推一", ar: [{ name: "歌手B" }], al: { picUrl: "http://p4.music.126.net/daily.jpg" } }] }
+        }
+    });
+    assert.equal(new URL(home3.request.url).pathname, "/eapi/v6/playlist/detail");
+    const homeFeed = run("feed.home", {}, {
+        session: ticket,
+        continuation: home3.continuation,
+        body: {
+            code: 200,
+            playlist: {
+                id: 3136952023,
+                name: "今天从《残酷な天使のテーゼ》听起",
+                coverImgUrl: "http://p2.music.126.net/real-radar.jpg",
+                creator: { nickname: "云音乐私人雷达" },
+                trackCount: 35
+            }
+        }
+    });
+    assert.equal(homeFeed.type, "home");
+    assert.equal(homeFeed.sections.length, 2);
+    assert.equal(homeFeed.sections[0].cards[0].kind, "daily");
+    assert.equal(homeFeed.sections[0].cards[0].artwork, "https://p4.music.126.net/daily.jpg?param=512y512");
+    assert.equal(homeFeed.sections[1].cards[0].playlistId, "3136952023");
+    assert.equal(homeFeed.sections[1].cards[0].title, "今天从《残酷な天使のテーゼ》听起");
+    assert.equal(homeFeed.sections[1].cards[0].artwork, "https://p2.music.126.net/real-radar.jpg?param=512y512");
+    assert.equal(homeFeed.sections[1].cards[0].trackCount, 35);
+    assert.equal(homeFeed.sections[1].cards[1].playlistId, "1001");
+    assert.equal(homeFeed.sections[1].cards[1].artwork, "https://p2.music.126.net/pl.jpg?param=512y512");
+
+    const dailyReq = run("feed.dailyTracks", {}, { session: ticket });
+    assert.equal(new URL(dailyReq.request.url).pathname, "/eapi/v3/discovery/recommend/songs");
+    const dailyRes = run("feed.dailyTracks", {}, {
+        session: ticket,
+        continuation: dailyReq.continuation,
+        body: { code: 200, data: { dailySongs: [{ id: 801, name: "日推一", ar: [{ name: "歌手B" }], al: { picUrl: "http://p4.music.126.net/d.jpg" } }] } }
+    });
+    assert.equal(dailyRes.type, "playlist");
+    assert.equal(dailyRes.tracks[0].artwork, "https://p4.music.126.net/d.jpg?param=512y512");
+
+    const plReq = run("playlist.get", { playlistId: "1001" });
+    assert.equal(new URL(plReq.request.url).pathname, "/eapi/v6/playlist/detail");
+    assert.equal(payload(plReq.request).n, 100);
+    const plRes = run("playlist.get", { playlistId: "1001" }, {
+        continuation: plReq.continuation,
+        body: {
+            code: 200,
+            playlist: {
+                id: 1001,
+                name: "歌单甲",
+                coverImgUrl: "https://p2.music.126.net/c.jpg",
+                trackIds: [{ id: 901 }, { id: 902 }],
+                tracks: [{ id: 901, name: "歌单一", ar: [{ name: "歌手C" }], al: {} }]
+            }
+        }
+    });
+    assert.equal(new URL(plRes.request.url).pathname, "/eapi/v3/song/detail");
+    const plDone = run("playlist.get", { playlistId: "1001" }, {
+        continuation: plRes.continuation,
+        body: {
+            code: 200,
+            songs: [
+                { id: 901, name: "歌单一", ar: [{ name: "歌手C" }], al: {} },
+                { id: 902, name: "歌单二", ar: [{ name: "歌手D" }], al: {} }
+            ]
+        }
+    });
+    assert.equal(plDone.type, "playlist");
+    assert.deepEqual(plDone.tracks.map(t => t.id), ["901", "902"]);
+    assert.equal(plDone.hasMore, false);
+
+    const manySongs = Array.from({ length: 20 }, (_, i) => ({
+        id: 1000 + i,
+        name: "Very Long Song Title " + i + " (Taylor's Version From The Vault)",
+        artists: [{ id: i + 1, name: "Taylor Swift / Featured Artist Name " + i }]
+    }));
+    const sStep1 = run("catalog.search", { query: "Taylor", offset: 0, limit: 30 }, {
+        body: { code: 200, result: { songs: manySongs, songCount: 100 } }
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(sStep1.continuation)) < 2048);
+    const sRes = run("catalog.search", { query: "Taylor", offset: 0, limit: 30 }, {
+        continuation: sStep1.continuation,
+        body: { code: 200, songs: manySongs.map(s => ({ id: s.id, name: s.name, ar: s.artists, al: { picUrl: "http://p1.music.126.net/s.jpg" } })) }
+    });
+    assert.equal(sRes.type, "search");
+    assert.equal(sRes.tracks.length, 20);
+    assert.equal(sRes.tracks[0].id, "1000");
+    assert.equal(sRes.hasMore, true);
+});
+
+test("room member profiles, user playlists, and insert-next queue command work as expected", () => {
+    const info = {
+        roomId: "room:123",
+        creatorId: 99,
+        roomUsers: [
+            { userId: 99, nickname: "开房人", avatarUrl: "http://p1.music.126.net/a.jpg" },
+            { userId: 100, nickname: "好友", avatarUrl: "https://other.example.com/b.jpg" }
+        ]
+    };
+    const resumed = run("room.resume", {}, {
+        session: ticket,
+        continuation: { step: "status" },
+        body: { code: 200, data: { inRoom: true, roomInfo: info } }
+    });
+    assert.deepEqual(resumed.memberProfiles, [
+        { id: "99", name: "开房人", avatar: "https://p1.music.126.net/a.jpg?param=128y128" },
+        { id: "100", name: "好友" }
+    ]);
+
+    const plStep1 = run("room.playlists", {}, { session: ticket });
+    assert.equal(new URL(plStep1.request.url).pathname, "/eapi/w/nuser/account/get");
+    const plStep2 = run("room.playlists", {}, {
+        session: ticket,
+        continuation: plStep1.continuation,
+        body: { code: 200, profile: { userId: 99 } }
+    });
+    assert.equal(new URL(plStep2.request.url).pathname, "/eapi/user/playlist");
+    const plDone = run("room.playlists", {}, {
+        session: ticket,
+        continuation: plStep2.continuation,
+        body: { code: 200, playlist: [{ id: 555, name: "我喜欢的音乐", trackCount: 42 }] }
+    });
+    assert.equal(plDone.type, "playlists");
+    assert.equal(plDone.items[0].id, "daily");
+    assert.equal(plDone.items[1].playlistId, "555");
+    assert.equal(plDone.items[1].trackCount, 42);
+
+    const qStep1 = run("room.queueNext", { roomId: "room:123", trackId: "303" }, { session: ticket });
+    const qStep2 = run("room.queueNext", { roomId: "room:123", trackId: "303" }, {
+        session: ticket,
+        continuation: qStep1.continuation,
+        body: { code: 200, profile: { userId: 99 } }
+    });
+    const qStep3 = run("room.queueNext", { roomId: "room:123", trackId: "303" }, {
+        session: ticket,
+        continuation: qStep2.continuation,
+        body: {
+            code: 200,
+            data: {
+                playCommand: { targetSongId: 101, serverSeq: 1 },
+                playlist: {
+                    displayList: { result: [101, 202] },
+                    randomList: { result: [202, 101] },
+                    version: [{ userId: "99", version: 3 }]
+                }
+            }
+        }
+    });
+    const queuedParam = JSON.parse(payload(qStep3.request).playlistParam);
+    assert.deepEqual(queuedParam.displayList, ["101", "303", "202"]);
+    assert.deepEqual(queuedParam.randomList, ["202", "101", "303"]);
+    assert.equal(queuedParam.version[0].version, 4);
+    const qDone = run("room.queueNext", { roomId: "room:123", trackId: "303" }, {
+        session: ticket,
+        continuation: qStep3.continuation,
+        body: { code: 200, data: { result: true } }
+    });
+    assert.deepEqual(qDone, { type: "queued", trackId: "303" });
 });

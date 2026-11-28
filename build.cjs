@@ -16,6 +16,8 @@ if (require.main === module) {
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, "index.js"), script());
     copyFileSync(join(__dirname, "manifest.json"), join(directory, "manifest.json"));
+    copyFileSync(join(__dirname, "menu-icon.svg"), join(directory, "menu-icon.svg"));
+    copyFileSync(join(__dirname, "icon.svg"), join(directory, "icon.svg"));
     copyFileSync(join(__dirname, "vendor/crypto-js/LICENSE"), join(directory, "LICENSE"));
     writeFileSync(join(directory, "NOTICE"), "Includes CryptoJS 4.2.0 (MIT), brix/crypto-js, commit 808f499ec789fcd68416328a40b8735a5c962116.\n");
 }

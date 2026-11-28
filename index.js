@@ -1,7 +1,7 @@
 "use strict";
 
 const origin = "https://music.163.com";
-const cdn = /^https?:\/\/(?:m10|m701|m801)\.music\.126\.net\//;
+const cdn = /^https?:\/\/(?:[a-z0-9-]+\.)*126\.net\//;
 const pageSize = 10;
 const playbackQualities = [
     ["standard", "标准"], ["higher", "较高"], ["exhigh", "极高"],
@@ -59,9 +59,23 @@ function post(path, values, session, continuation = {}) {
     };
 }
 
+function eapiCall(path, values, session, continuation = {}) {
+    if (session) return accountRequest(path, values, session, continuation);
+    return eapi(path, values, { device: newDevice(), cookies: {} }, continuation);
+}
+
 function json(response) {
     if (response.status !== 200) throw new Error("Service request failed");
     return JSON.parse(response.body);
+}
+
+function safeJson(response) {
+    if (!response || response.status !== 200) return null;
+    try {
+        return JSON.parse(response.body);
+    } catch (_) {
+        return null;
+    }
 }
 
 function keyOf(key) {
@@ -75,29 +89,102 @@ function trackId(value) {
     return id;
 }
 
+function artworkUrl(raw, size = 512) {
+    if (typeof raw !== "string") return undefined;
+    const url = raw.replace(/^http:/, "https:");
+    return /^https:\/\/(?:[a-z0-9-]+\.)*126\.net\//.test(url)
+        ? url.split("?", 1)[0] + `?param=${size}y${size}` : undefined;
+}
+
 function artworkOf(song) {
-    const value = song?.al?.picUrl ?? song?.album?.picUrl;
-    if (typeof value !== "string") return undefined;
-    const url = value.replace(/^http:/, "https:");
-    return /^https:\/\/p[1-4]\.music\.126\.net\//.test(url)
-        ? url.split("?", 1)[0] + "?param=512y512" : undefined;
+    return artworkUrl(song?.al?.picUrl ?? song?.album?.picUrl ?? song?.picUrl);
+}
+
+function trackOf(song) {
+    const artistNames = (song.ar ?? song.artists ?? song.song?.artists ?? [])
+        .map(artist => artist?.name)
+        .filter(Boolean);
+    return {
+        id: trackId(song.id),
+        title: String(song.name || "未知曲目").slice(0, 80),
+        artist: artistNames.join(" / ").slice(0, 160),
+        artwork: artworkOf(song) ?? artworkOf(song.song)
+    };
+}
+
+function playlistCardOf(row) {
+    const pid = trackId(row.id);
+    const count = Math.trunc(Number(row.trackCount));
+    const card = {
+        id: "pl-" + pid,
+        kind: "playlist",
+        playlistId: pid,
+        title: String(row.name || "推荐歌单").slice(0, 80),
+        artwork: artworkUrl(row.picUrl ?? row.coverImgUrl)
+    };
+    const subtitle = String(row.copywriter || row.creator?.nickname || "").trim().slice(0, 120);
+    if (subtitle) card.subtitle = subtitle;
+    if (Number.isInteger(count) && count > 0) card.trackCount = count;
+    return card;
+}
+
+function homeFeedResult(playlists, dailyArtwork, session) {
+    const sections = [];
+    if (session) {
+        sections.push({
+            id: "shortcuts",
+            title: "",
+            layout: "actions",
+            cards: [{
+                id: "daily",
+                kind: "daily",
+                title: "每日推荐",
+                subtitle: "根据你的音乐口味每日更新",
+                ...(dailyArtwork ? { artwork: dailyArtwork } : {}),
+                action: { operation: "feed.dailyTracks", params: {} }
+            }]
+        });
+    } else {
+        sections.push({
+            id: "shortcuts",
+            title: "",
+            layout: "actions",
+            cards: [{
+                id: "hot-chart",
+                kind: "playlist",
+                playlistId: "3778678",
+                title: "云音乐热歌榜",
+                subtitle: "每日热门流行金曲排行"
+            }]
+        });
+    }
+    if (playlists.length) {
+        sections.push({
+            id: "playlists",
+            title: "推荐歌单",
+            layout: "playlists",
+            cards: playlists
+        });
+    }
+    return { type: "home", title: "网易云音乐", sections };
+}
+
+function searchTracksAndMore(body, offset, limit) {
+    if (body.code !== 200) throw new Error("Search failed");
+    const tracks = (body.result?.songs ?? []).slice(0, limit).map(trackOf);
+    const total = Number(body.result?.songCount);
+    const more = tracks.length === limit && offset < 990 && (!Number.isFinite(total) || offset + limit < total);
+    return { tracks, more };
 }
 
 function searchPage(body, query, offset) {
-    if (body.code !== 200) throw new Error("Search failed");
-    const tracks = (body.result?.songs ?? []).slice(0, pageSize).map(song => ({
-        id: trackId(song.id),
-        title: String(song.name || "未知曲目").slice(0, 80),
-        artist: (song.artists ?? song.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
-        artwork: artworkOf(song)
-    }));
+    const { tracks, more } = searchTracksAndMore(body, offset, pageSize);
     const blocks = tracks.map(({ title, artist }, index) => ({
         ...action(title, "catalog.track", { tracks, index }),
         ...(artist ? { subtitle: artist } : {})
     }));
     if (!blocks.length) blocks.push({ type: "text", text: "没有找到歌曲" });
     if (offset > 0) blocks.push(action("上一页", "catalog.search", { query, offset: offset - pageSize }));
-    const more = tracks.length === pageSize && offset < 990 && offset + pageSize < Number(body.result?.songCount);
     return page("results", query, blocks, more
         ? { edgeAction: action("下一页", "catalog.search", { query, offset: offset + pageSize }) }
         : {});
@@ -138,16 +225,25 @@ function invitation(value) {
 }
 
 function roomDescription(info) {
+    const users = (info.roomUsers ?? []).filter(user => user.userId).slice(0, 16);
     return {
         id: roomIdOf(info.roomId),
-        members: (info.roomUsers ?? []).filter(user => user.userId)
-            .slice(0, 16).map(user => String(user.nickname || "网易云用户").slice(0, 80)),
+        members: users.map(user => String(user.nickname || "网易云用户").slice(0, 80)),
+        memberProfiles: users.map(user => {
+            const avatar = artworkUrl(user.avatarUrl, 128);
+            return {
+                id: String(user.userId),
+                name: String(user.nickname || "网易云用户").slice(0, 80),
+                ...(avatar ? { avatar } : {})
+            };
+        }),
         creator: info.creatorId ? trackId(info.creatorId) : null
     };
 }
 
 function roomView(room, tracks = [], playback = null) {
     const result = { type: "room", id: room.id, title: "网易云一起听", members: room.members, tracks };
+    if (room.memberProfiles) result.memberProfiles = room.memberProfiles;
     if (playback) {
         result.playback = playback;
         if (room.creator) result.inviteUrl = invitePrefix + "roomId=" + encodeURIComponent(room.id) +
@@ -162,7 +258,7 @@ function roomMenu(session) {
         action("扫码登录", "account.login")
     ]);
     return page("roomMenu", "一起听", [
-        { type: "text", text: "发起一起听时，先搜索并打开一首歌。" },
+        { type: "text", text: "基于当前曲目发起，或粘贴邀请链接加入。" },
         action("继续已有房间", "room.resume"),
         { type: "field", id: "invite", label: "网易云邀请链接" }
     ], { edgeAction: action("加入", "room.join", {}, ["invite"]) });
@@ -189,14 +285,14 @@ function playbackOf(command) {
     };
 }
 
-function reportCommand(roomId, targetId, action, local, session, next) {
-    if (!["play", "pause", "select"].includes(action)) throw new Error("Unknown room action");
+function reportCommand(roomId, targetId, actionName, local, session, next) {
+    if (!["play", "pause", "select"].includes(actionName)) throw new Error("Unknown room action");
     const commandInfo = {
-        commandType: action === "select" ? "GOTO" : action.toUpperCase(),
+        commandType: actionName === "select" ? "GOTO" : actionName.toUpperCase(),
         targetSongId: targetId,
         formerSongId: local?.trackId ? trackId(local.trackId) : "-1",
-        progress: action === "select" || local?.trackId !== targetId ? 0 : position(local.positionMs),
-        playStatus: action === "pause" ? "PAUSE" : "PLAY",
+        progress: actionName === "select" || local?.trackId !== targetId ? 0 : position(local.positionMs),
+        playStatus: actionName === "pause" ? "PAUSE" : "PLAY",
         clientSeq: Date.now()
     };
     return accountRequest(roomApi + "/play/command/report", { roomId, commandInfo: JSON.stringify(commandInfo) },
@@ -220,6 +316,12 @@ function roomStep(operation, params, session, response, state) {
                 }, session, { step: "heartbeat" });
             }
             return roomStatus(session);
+        case "room.playlists":
+            return accountRequest("/api/w/nuser/account/get", {}, session, { step: "playlistAccount" });
+        case "room.queueNext":
+            roomIdOf(params.roomId);
+            trackId(params.trackId);
+            return accountRequest("/api/w/nuser/account/get", {}, session, { step: "queueAccount" });
         case "room.resume":
             return roomStatus(session);
         case "room.control":
@@ -236,7 +338,7 @@ function roomStep(operation, params, session, response, state) {
         if (state.step === "heartbeat") return roomStatus(session);
         throw new Error("Room service rejected the request");
     }
-    if (["seedQueue", "seedCommand", "command", "advance", "leave", "heartbeat"].includes(state.step) &&
+    if (["seedQueue", "seedCommand", "command", "advance", "leave", "heartbeat", "queueDone"].includes(state.step) &&
         (body.data?.success === false || body.data?.result === false)) {
         throw new Error("Room service rejected the action");
     }
@@ -247,7 +349,12 @@ function roomStep(operation, params, session, response, state) {
         }
         case "seedAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
-            const ids = [...new Set(params.tracks.map(track => trackId(track.id)))].slice(0, 10);
+            const allIds = [...new Set(params.tracks.map(track => trackId(track.id)))];
+            const selectedId = trackId(params.tracks[params.index].id);
+            const selectedPos = allIds.indexOf(selectedId);
+            const start = selectedPos >= 10 ? Math.max(0, selectedPos - 2) : 0;
+            const ids = allIds.slice(start, start + 10);
+            if (!ids.includes(selectedId)) ids.unshift(selectedId);
             const playlistParam = {
                 commandType: "REPLACE", version: [{ userId, version: 1 }],
                 anchorSongId: "", anchorPosition: -1, randomList: ids, displayList: ids
@@ -256,6 +363,76 @@ function roomStep(operation, params, session, response, state) {
                 roomId: state.room.id, playlistParam: JSON.stringify(playlistParam)
             }, session, { step: "seedQueue", room: state.room });
         }
+        case "playlistAccount": {
+            const userId = trackId(body.profile?.userId ?? body.account?.id);
+            return accountRequest("/api/user/playlist", { uid: userId, offset: 0, limit: 30 },
+                session, { step: "userPlaylists" });
+        }
+        case "userPlaylists": {
+            const rows = (body.playlist ?? []).slice(0, 20);
+            const items = [
+                { id: "daily", kind: "daily", title: "每日推荐", subtitle: "根据你的音乐口味每日更新", trackCount: 0 },
+                ...rows.map(row => {
+                    const count = Math.max(0, Math.trunc(Number(row.trackCount) || 0));
+                    const artwork = artworkUrl(row.coverImgUrl ?? row.picUrl, 256);
+                    return {
+                        id: trackId(row.id),
+                        kind: "playlist",
+                        playlistId: trackId(row.id),
+                        title: String(row.name || "歌单").slice(0, 80),
+                        subtitle: `${count} 首`,
+                        trackCount: count,
+                        ...(artwork ? { artwork } : {})
+                    };
+                })
+            ];
+            return { type: "playlists", items };
+        }
+        case "queueAccount": {
+            const userId = trackId(body.profile?.userId ?? body.account?.id);
+            return accountRequest(roomApi + "/sync/playlist/get", { roomId: roomIdOf(params.roomId) },
+                session, { step: "queueLoad", userId });
+        }
+        case "queueLoad": {
+            const targetId = trackId(params.trackId);
+            const playlist = body.data?.playlist;
+            const playback = playbackOf(body.data?.playCommand);
+            const anchorId = playback?.trackId ?? "";
+            const toIds = raw => {
+                const arr = Array.isArray(raw) ? raw : raw?.result ?? [];
+                return [...new Set(arr.map(value => roomTrackId(value)).filter(Boolean))];
+            };
+            const insertAfterAnchor = ids => {
+                const filtered = ids.filter(id => id !== targetId);
+                const idx = anchorId ? filtered.indexOf(anchorId) : -1;
+                if (idx >= 0) filtered.splice(idx + 1, 0, targetId);
+                else filtered.unshift(targetId);
+                return filtered;
+            };
+            const displayList = insertAfterAnchor(toIds(playlist?.displayList));
+            const randomBase = toIds(playlist?.randomList);
+            const randomList = randomBase.length ? insertAfterAnchor(randomBase) : displayList;
+            const rawVersions = Array.isArray(playlist?.version) ? playlist.version : [];
+            const nextVersion = rawVersions.some(v => String(v?.userId) === state.userId)
+                ? rawVersions.map(v => String(v?.userId) === state.userId
+                    ? { userId: state.userId, version: (Math.trunc(Number(v.version)) || 0) + 1 }
+                    : v)
+                : [...rawVersions, { userId: state.userId, version: 1 }];
+            const playlistParam = {
+                commandType: "REPLACE",
+                version: nextVersion,
+                anchorSongId: anchorId,
+                anchorPosition: anchorId ? displayList.indexOf(anchorId) : -1,
+                randomList,
+                displayList
+            };
+            return accountRequest(roomApi + "/sync/list/command/report", {
+                roomId: roomIdOf(params.roomId),
+                playlistParam: JSON.stringify(playlistParam)
+            }, session, { step: "queueDone" });
+        }
+        case "queueDone":
+            return { type: "queued", trackId: trackId(params.trackId) };
         case "seedQueue":
             return reportCommand(state.room.id, trackId(params.tracks[params.index].id), "select", null,
                 session, { step: "seedCommand", room: state.room });
@@ -265,12 +442,11 @@ function roomStep(operation, params, session, response, state) {
             if (body.data?.joinable !== true) throw new Error("Room is not open");
             return accountRequest(roomApi + "/play/invitation/accept", { ...invitation(params.invite), refer: "inbox_invite" },
                 session, { step: "join" });
-        case "join":
-            {
-                const room = roomDescription(body.data?.roomInfo);
-                if (room.id !== invitation(params.invite).roomId) throw new Error("Unexpected room");
-                return roomView(room);
-            }
+        case "join": {
+            const room = roomDescription(body.data?.roomInfo);
+            if (room.id !== invitation(params.invite).roomId) throw new Error("Unexpected room");
+            return roomView(room);
+        }
         case "command":
         case "heartbeat":
             return roomStatus(session);
@@ -349,6 +525,200 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
     switch (operation) {
         case "ui.open":
             return home(session);
+        case "account.get": {
+            if (!session) return { type: "account", signedIn: false, name: "未登录", subtitle: "点击下方按钮扫码登录" };
+            if (!response) return accountRequest("/api/w/nuser/account/get", {}, session, { step: "accountGet" });
+            const body = safeJson(response);
+            const profile = body?.profile ?? body?.data?.profile ?? {};
+            const acct = body?.account ?? body?.data?.account ?? {};
+            const uid = profile.userId ?? acct.id;
+            if (body?.code !== 200 || !uid) {
+                return { type: "account", signedIn: false, name: "登录已过期", subtitle: "请重新扫码登录" };
+            }
+            const name = String(profile.nickname || acct.userName || "网易云用户").slice(0, 80);
+            const signature = String(profile.signature || "").trim();
+            return {
+                type: "account",
+                signedIn: true,
+                name,
+                subtitle: (signature || ("UID " + uid)).slice(0, 120),
+                avatar: artworkUrl(profile.avatarUrl, 256)
+            };
+        }
+        case "feed.home": {
+            if (!response) {
+                return session
+                    ? accountRequest("/api/v1/discovery/recommend/resource", {}, session, { step: "homePlaylists" })
+                    : eapi("/api/personalized/playlist", { limit: 6, total: true, n: 1000 },
+                        { device: newDevice(), cookies: {} }, { step: "homePlaylists" });
+            }
+            if (continuation?.step === "homePlaylists") {
+                const body = safeJson(response);
+                const rows = body?.code === 200 ? (body.recommend ?? body.result ?? []) : [];
+                const playlists = [];
+                for (const row of rows.slice(0, 6)) {
+                    try {
+                        playlists.push(playlistCardOf(row));
+                    } catch (_) {
+                    }
+                }
+                if (session) {
+                    return accountRequest("/api/v3/discovery/recommend/songs", {}, session, {
+                        step: "homeDaily",
+                        playlists
+                    });
+                }
+                return homeFeedResult(playlists, undefined, session);
+            }
+            if (continuation?.step === "homeDaily") {
+                const body = safeJson(response);
+                const rows = body?.code === 200 ? (body.data?.dailySongs ?? body.recommend ?? []) : [];
+                let dailyArtwork;
+                for (const row of rows) {
+                    const art = artworkOf(row);
+                    if (art) {
+                        dailyArtwork = art;
+                        break;
+                    }
+                }
+                const playlists = continuation.playlists ?? [];
+                const radarIndex = playlists.findIndex(pl =>
+                    pl.playlistId === "3136952023" ||
+                    pl.title === "私人雷达" ||
+                    String(pl.subtitle || "").includes("私人雷达")
+                );
+                if (session && radarIndex >= 0) {
+                    return eapiCall("/api/v6/playlist/detail", {
+                        id: playlists[radarIndex].playlistId,
+                        n: 0,
+                        s: 0
+                    }, session, {
+                        step: "homeRadar",
+                        playlists,
+                        dailyArtwork,
+                        radarIndex
+                    });
+                }
+                return homeFeedResult(playlists, dailyArtwork, session);
+            }
+            if (continuation?.step === "homeRadar") {
+                const body = safeJson(response);
+                const pl = body?.code === 200 ? body.playlist : null;
+                const playlists = (continuation.playlists ?? []).slice();
+                const idx = continuation.radarIndex;
+                if (pl && Number.isInteger(idx) && idx >= 0 && idx < playlists.length) {
+                    const current = playlists[idx];
+                    const updated = { ...current };
+                    const name = String(pl.name || "").trim().slice(0, 80);
+                    if (name) updated.title = name;
+                    const art = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
+                    if (art) updated.artwork = art;
+                    const sub = String(pl.creator?.nickname || current.subtitle || "").trim().slice(0, 120);
+                    if (sub) updated.subtitle = sub;
+                    const count = Math.trunc(Number(pl.trackCount ?? pl.trackIds?.length));
+                    if (Number.isInteger(count) && count > 0) updated.trackCount = count;
+                    playlists[idx] = updated;
+                }
+                return homeFeedResult(playlists, continuation.dailyArtwork, session);
+            }
+            throw new Error("Invalid home feed continuation");
+        }
+        case "feed.dailyTracks": {
+            if (!session) throw new Error("Sign-in required");
+            if (!response) return accountRequest("/api/v3/discovery/recommend/songs", {}, session, { step: "dailySongs" });
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Daily tracks unavailable");
+            const rows = (body.data?.dailySongs ?? body.recommend ?? []).slice(0, 100);
+            const tracks = [];
+            for (const row of rows) {
+                try {
+                    tracks.push(trackOf(row));
+                } catch (_) {
+                }
+            }
+            return {
+                type: "playlist",
+                id: "daily",
+                title: "每日推荐",
+                subtitle: "根据你的音乐口味每日更新",
+                artwork: tracks[0]?.artwork,
+                tracks
+            };
+        }
+        case "playlist.get": {
+            const pid = trackId(params.playlistId ?? params.id);
+            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
+            const pageLimit = 100;
+            if (!response) {
+                return eapiCall("/api/v6/playlist/detail", { id: pid, n: offset === 0 ? pageLimit : 1, s: 0 }, session, {
+                    step: "playlistDetail",
+                    pid,
+                    offset
+                });
+            }
+            if (continuation?.step === "playlistTracks") {
+                const body = json(response);
+                if (body.code !== 200) throw new Error("Playlist tracks unavailable");
+                const byId = new Map((body.songs ?? []).map(song => [String(song.id), song]));
+                const tracks = continuation.ids
+                    .map(id => byId.get(id))
+                    .filter(Boolean)
+                    .map(trackOf);
+                return {
+                    type: "playlist",
+                    id: continuation.meta.id,
+                    title: continuation.meta.title,
+                    ...(continuation.meta.subtitle ? { subtitle: continuation.meta.subtitle } : {}),
+                    artwork: continuation.meta.artwork ?? tracks[0]?.artwork,
+                    tracks,
+                    hasMore: Boolean(continuation.hasMore)
+                };
+            }
+            const body = json(response);
+            const pl = body.playlist;
+            if (body.code !== 200 || !pl) throw new Error("Playlist unavailable");
+            const title = String(pl.name || "歌单").slice(0, 80);
+            const subtitle = String(pl.creator?.nickname || pl.description || "").trim().slice(0, 120) || undefined;
+            const artwork = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
+            const allIds = (pl.trackIds ?? []).map(entry => {
+                try {
+                    return trackId(entry?.id ?? entry);
+                } catch (_) {
+                    return null;
+                }
+            }).filter(Boolean);
+            const directTracks = offset === 0 ? (pl.tracks ?? []).slice(0, pageLimit).map(trackOf) : [];
+            const needMoreDirect = offset === 0 && directTracks.length > 0 && directTracks.length < Math.min(pageLimit, allIds.length);
+            if (offset === 0 && !needMoreDirect && (directTracks.length > 0 || allIds.length === 0)) {
+                return {
+                    type: "playlist",
+                    id: pid,
+                    title,
+                    ...(subtitle ? { subtitle } : {}),
+                    artwork: artwork ?? directTracks[0]?.artwork,
+                    tracks: directTracks,
+                    hasMore: allIds.length > directTracks.length
+                };
+            }
+            const ids = allIds.slice(offset, offset + pageLimit);
+            if (!ids.length) {
+                return {
+                    type: "playlist",
+                    id: pid,
+                    title,
+                    ...(subtitle ? { subtitle } : {}),
+                    artwork,
+                    tracks: [],
+                    hasMore: false
+                };
+            }
+            return eapiCall("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id: Number(id) }))) }, session, {
+                step: "playlistTracks",
+                ids,
+                hasMore: offset + ids.length < allIds.length,
+                meta: { id: pid, title, subtitle, artwork }
+            });
+        }
         case "account.login": {
             if (!response) {
                 const device = newDevice();
@@ -388,24 +758,48 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             return { type: "session", value: null, page: home(null) };
         case "catalog.search": {
             const query = String(params.query ?? "").trim().slice(0, 80);
-            if (!query) return page("results", "搜索", [{ type: "text", text: "请输入歌曲或歌手名。" }]);
+            const hostSearch = params.limit != null || params.format === "search";
+            if (!query) {
+                return hostSearch
+                    ? { type: "search", tracks: [], hasMore: false }
+                    : page("results", "搜索", [{ type: "text", text: "请输入歌曲或歌手名。" }]);
+            }
             const offset = Number(params.offset ?? 0);
             if (!Number.isInteger(offset) || offset < 0 || offset > 990) throw new Error("Invalid page");
-            if (!response) return post("/api/search/get", { s: query, type: 1, limit: pageSize, offset }, session);
+            const limit = hostSearch
+                ? Math.min(20, Math.max(1, Math.trunc(Number(params.limit) || pageSize)))
+                : pageSize;
+            if (!response) return post("/api/search/get", { s: query, type: 1, limit, offset }, session);
             const body = json(response);
             if (continuation?.step === "searchDetails") {
                 if (body.code !== 200) throw new Error("Song details unavailable");
                 const byId = new Map((body.songs ?? []).map(song => [String(song.id), song]));
-                const songs = continuation.songs.map(song => byId.get(String(song.id)) ?? song);
-                return searchPage({ code: 200, result: { songs, songCount: continuation.songCount } }, query, offset);
+                const ids = continuation.ids ?? [];
+                const names = continuation.names ?? [];
+                const songs = ids.map((id, i) => byId.get(id) ?? { id, name: names[i] ?? "未知曲目", artists: [] });
+                const merged = { code: 200, result: { songs, songCount: continuation.songCount } };
+                if (hostSearch) {
+                    const { tracks, more } = searchTracksAndMore(merged, offset, limit);
+                    return { type: "search", tracks, hasMore: more };
+                }
+                return searchPage(merged, query, offset);
             }
             if (body.code !== 200) throw new Error("Search failed");
-            const songs = (body.result?.songs ?? []).slice(0, pageSize);
-            if (!songs.length) return searchPage(body, query, offset);
-            return accountRequest("/api/v3/song/detail", {
-                c: JSON.stringify(songs.map(song => ({ id: Number(trackId(song.id)) })))
-            }, session, { step: "searchDetails", songCount: body.result.songCount,
-                songs: songs.map(song => ({ id: song.id, name: song.name, artists: song.artists })) });
+            const songs = (body.result?.songs ?? []).slice(0, limit);
+            if (!songs.length) {
+                return hostSearch
+                    ? { type: "search", tracks: [], hasMore: false }
+                    : searchPage(body, query, offset);
+            }
+            const ids = songs.map(song => trackId(song.id));
+            return eapiCall("/api/v3/song/detail", {
+                c: JSON.stringify(ids.map(id => ({ id: Number(id) })))
+            }, session, {
+                step: "searchDetails",
+                songCount: body.result.songCount,
+                ids,
+                names: songs.map(song => String(song.name || "").slice(0, 40))
+            });
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
@@ -424,11 +818,11 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             const level = playbackQuality(params.options?.level);
             return page("playerMenu", "网易云音乐", [
                 { type: "offline.track", track },
-                ...(!params.cached ? [{
+                {
                     ...action("音质：" + playbackQualities.find(([key]) => key === level)[1],
                         "player.quality", { trackId: track.id }),
-                    icon: "quality"
-                }] : [])
+                    icon: "quality:" + level
+                }
             ]);
         }
         case "player.quality": {
