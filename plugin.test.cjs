@@ -236,6 +236,20 @@ test("room queues retain wrapped track IDs and follow the provider's shuffle ord
             randomList: { result: [{ value: 103 }, 101, { songId: 102 }] } });
         assert.deepEqual(shuffled.tracks.map(track => track.id), ["103", "101", "102"]);
     }
+    const largeIds = Array.from({ length: 25 }, (_, i) => String(200 + i));
+    const largeKnown = largeIds.map((id, i) => ({ id, title: `曲${i}` }));
+    const largeRoom = run("room.sync", { roomId: "room:123", knownTracks: largeKnown }, {
+        session: ticket,
+        continuation: { step: "playlist", room },
+        body: {
+            code: 200,
+            data: {
+                playlist: { playMode: "SEQUENCE", displayList: largeIds },
+                playCommand: { targetSongId: Number(largeIds[12]), progress: 1000, playStatus: "PLAY", serverSeq: 9 }
+            }
+        }
+    });
+    assert.deepEqual(largeRoom.tracks.map(track => track.id), largeIds);
 });
 
 test("EAPI QR login keeps its device and anonymous cookies through polling and saves the confirmed session", () => {

@@ -360,13 +360,23 @@ function playbackOf(command) {
     };
 }
 
+const maxRoomTracks = 200;
+
+function roomTrackWindow(ids, anchorId) {
+    if (ids.length <= maxRoomTracks) return ids;
+    const pos = anchorId ? ids.indexOf(anchorId) : -1;
+    const start = pos >= maxRoomTracks
+        ? Math.min(ids.length - maxRoomTracks, Math.max(0, pos - Math.floor(maxRoomTracks / 2)))
+        : 0;
+    const windowed = ids.slice(start, start + maxRoomTracks);
+    if (anchorId && !windowed.includes(anchorId)) windowed.unshift(anchorId);
+    return windowed;
+}
+
 function seedPlaylistRequest(room, userId, params) {
     const allIds = [...new Set(params.tracks.map(track => trackId(track.id)))];
     const selectedId = trackId(params.tracks[params.index].id);
-    const selectedPos = allIds.indexOf(selectedId);
-    const start = selectedPos >= 10 ? Math.max(0, selectedPos - 2) : 0;
-    const ids = allIds.slice(start, start + 10);
-    if (!ids.includes(selectedId)) ids.unshift(selectedId);
+    const ids = roomTrackWindow(allIds, selectedId);
     const byId = new Map(params.tracks.map(track => [trackId(track.id), track]));
     const tracks = ids.map(id => byId.get(id)).filter(Boolean).map(track => ({
         id: trackId(track.id),
@@ -648,8 +658,7 @@ function roomStep(operation, params, session, response, state) {
             const ids = [...new Set(list.map(value => roomTrackId(value)).filter(Boolean))];
             if (playback && !ids.includes(playback.trackId)) ids.unshift(playback.trackId);
             if (!ids.length) return roomView(state.room, [], playback, session);
-            const start = playback ? Math.max(0, ids.indexOf(playback.trackId) - 4) : 0;
-            const visible = ids.slice(start, start + 10);
+            const visible = roomTrackWindow(ids, playback?.trackId ?? null);
             const local = params.local;
             if (operation === "room.sync" && playback?.playing && local?.playing &&
                 local.previousTrackId === playback.trackId && ids.includes(local.trackId)) {
@@ -663,14 +672,18 @@ function roomStep(operation, params, session, response, state) {
         case "advance":
             return roomTracks(state.room, state.ids, state.playback, params.knownTracks, session);
         case "details": {
+            const knownById = new Map((params.knownTracks ?? []).map(track => [track.id, track]));
             const byId = new Map((body.songs ?? []).map(song => [String(song.id), song]));
             const tracks = state.ids.map(id => {
-                const song = byId.get(id);
-                return {
-                    id, title: String(song?.name || "曲目 " + id).slice(0, 80),
-                    artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
-                    artwork: artworkOf(song)
-                };
+                if (byId.has(id)) {
+                    const song = byId.get(id);
+                    return {
+                        id, title: String(song?.name || "曲目 " + id).slice(0, 80),
+                        artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
+                        artwork: artworkOf(song)
+                    };
+                }
+                return knownById.get(id) ?? { id, title: "曲目 " + id, artist: "" };
             });
             return roomView(state.room, tracks, state.playback, session);
         }
@@ -694,8 +707,31 @@ function roomTrackId(value, depth = 0) {
 function roomTracks(room, ids, playback, known, session) {
     const byId = new Map((known ?? []).map(track => [track.id, track]));
     if (ids.every(id => byId.has(id))) return roomView(room, ids.map(id => byId.get(id)), playback, session);
-    return accountRequest("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id }))) }, session,
-        { step: "details", room, ids, playback });
+    const missingIds = ids.filter(id => !byId.has(id));
+    if (missingIds.length <= 100 || !globalThis.wrHost?.http) {
+        return accountRequest("/api/v3/song/detail", { c: JSON.stringify(missingIds.map(id => ({ id }))) }, session,
+            { step: "details", room, ids, playback });
+    }
+    const reqs = [];
+    for (let i = 0; i < missingIds.length; i += 100) {
+        reqs.push(accountRequest("/api/v3/song/detail",
+            { c: JSON.stringify(missingIds.slice(i, i + 100).map(id => ({ id }))) }, session).request);
+    }
+    const fetchedById = new Map();
+    for (const res of hostHttpAll(reqs)) {
+        const parsed = safeJson(res);
+        for (const song of (parsed?.songs ?? [])) fetchedById.set(String(song.id), song);
+    }
+    const tracks = ids.map(id => {
+        if (byId.has(id)) return byId.get(id);
+        const song = fetchedById.get(id);
+        return {
+            id, title: String(song?.name || "曲目 " + id).slice(0, 80),
+            artist: (song?.ar ?? []).map(artist => artist.name).filter(Boolean).join(" / ").slice(0, 160),
+            artwork: artworkOf(song)
+        };
+    });
+    return roomView(room, tracks, playback, session);
 }
 
 function hostHttpAll(reqs) {
