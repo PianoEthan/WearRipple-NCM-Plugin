@@ -960,12 +960,14 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     }
                 }
                 const firstArtwork = tracks[0]?.artwork ?? (rows[0] ? artworkOf(rows[0]?.data ?? rows[0]?.song ?? rows[0]) : undefined);
+                const totalCount = Math.max(rows.length, Math.trunc(Number(body.data?.total) || 0));
                 return {
                     type: "playlist",
                     id: "history",
                     title: "历史记录",
                     subtitle: "最近播放",
                     artwork: firstArtwork,
+                    trackCount: totalCount,
                     tracks,
                     hasMore: offset + pageRows.length < rows.length
                 };
@@ -992,6 +994,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     title: continuation.meta.title,
                     ...(continuation.meta.subtitle ? { subtitle: continuation.meta.subtitle } : {}),
                     artwork: continuation.meta.artwork ?? tracks[0]?.artwork,
+                    ...(continuation.meta.trackCount > 0 ? { trackCount: continuation.meta.trackCount } : {}),
                     tracks,
                     hasMore: Boolean(continuation.hasMore)
                 };
@@ -1009,6 +1012,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     return null;
                 }
             }).filter(Boolean);
+            const totalCount = Math.max(allIds.length, Math.trunc(Number(pl.trackCount) || 0));
             const directTracks = offset === 0 ? (pl.tracks ?? []).slice(0, pageLimit).map(trackOf) : [];
             const needMoreDirect = offset === 0 && directTracks.length > 0 && directTracks.length < Math.min(pageLimit, allIds.length);
             if (offset === 0 && !needMoreDirect && (directTracks.length > 0 || allIds.length === 0)) {
@@ -1018,6 +1022,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     title,
                     ...(subtitle ? { subtitle } : {}),
                     artwork: artwork ?? directTracks[0]?.artwork,
+                    ...(totalCount > 0 ? { trackCount: totalCount } : {}),
                     tracks: directTracks,
                     hasMore: allIds.length > directTracks.length
                 };
@@ -1030,6 +1035,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     title,
                     ...(subtitle ? { subtitle } : {}),
                     artwork,
+                    ...(totalCount > 0 ? { trackCount: totalCount } : {}),
                     tracks: [],
                     hasMore: false
                 };
@@ -1038,7 +1044,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 step: "playlistTracks",
                 ids,
                 hasMore: offset + ids.length < allIds.length,
-                meta: { id: pid, title, subtitle, artwork }
+                meta: { id: pid, title, subtitle, artwork, trackCount: totalCount }
             });
         }
         case "account.login": {
