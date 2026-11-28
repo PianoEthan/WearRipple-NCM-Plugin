@@ -411,9 +411,15 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         }
         case "media.resolve": {
             const id = trackId(params.trackId);
-            if (!response) return accountRequest("/api/song/enhance/player/url/v1", {
-                ids: "[" + id + "]", level: "standard", encodeType: "flac"
-            }, session);
+            if (!response) {
+                const request = accountRequest("/api/song/enhance/player/url/v1", {
+                    ids: "[" + id + "]", level: "standard", encodeType: "flac"
+                }, session);
+                // MeiloX uses this desktop UA for web QR sessions. An iPhone UA with
+                // our PC EAPI envelope is rejected with -460, even when MUSIC_U is valid.
+                request.request.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
+                return request;
+            }
             const body = json(response);
             const item = body.data?.find(row => String(row.id) === id);
             if (body.code !== 200 || item?.code !== 200 || item.freeTrialInfo || !cdn.test(item.url ?? "")) {

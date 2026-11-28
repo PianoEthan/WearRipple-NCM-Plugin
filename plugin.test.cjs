@@ -298,6 +298,8 @@ test("official trailing-slash invitations and existing roomInfo without an inRoo
 test("stream resolution carries the complete signed-in EAPI context and accepts approved VIP audio", () => {
     const initial = run("media.resolve", { trackId: "101" }, { session: ticket });
     assert.equal(new URL(initial.request.url).pathname, "/eapi/song/enhance/player/url/v1");
+    assert.match(initial.request.headers["User-Agent"], /NeteaseMusicDesktop\/3\.0\.18\.203152$/);
+    assert.ok(!initial.request.headers["User-Agent"].includes("iPhone"));
     const request = payload(initial.request);
     assert.equal(request.ids, "[101]");
     assert.equal(request.level, "standard");
