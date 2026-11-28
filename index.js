@@ -3,6 +3,15 @@
 const origin = "https://music.163.com";
 const cdn = /^https?:\/\/(?:m10|m701|m801)\.music\.126\.net\//;
 const pageSize = 10;
+const playbackQualities = [
+    ["standard", "标准"], ["higher", "较高"], ["exhigh", "极高"],
+    ["lossless", "无损"], ["hires", "Hi-Res"]
+];
+
+function playbackQuality(value = "standard") {
+    if (!playbackQualities.some(([level]) => level === value)) throw new Error("Invalid playback quality");
+    return value;
+}
 
 function page(id, title, blocks, options = {}) {
     return { type: "page", id, title, blocks, ...options };
@@ -409,11 +418,37 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
                 { type: "offline.track", track }
             ], { edgeAction: action("播放", "catalog.play", params) });
         }
+        case "player.menu": {
+            const track = params.track;
+            if (!track || trackId(track.id) !== trackId(params.trackId)) throw new Error("Track missing");
+            const level = playbackQuality(params.options?.level);
+            return page("playerMenu", "网易云音乐", [
+                { type: "offline.track", track },
+                ...(!params.cached ? [{
+                    ...action("音质：" + playbackQualities.find(([key]) => key === level)[1],
+                        "player.quality", { trackId: track.id }),
+                    icon: "quality"
+                }] : [])
+            ]);
+        }
+        case "player.quality": {
+            trackId(params.trackId);
+            const current = playbackQuality(params.options?.level);
+            return page("playbackQuality", "播放音质", [
+                { type: "text", text: "选择后从原进度继续播放，可用音质取决于账号和曲目。" },
+                ...playbackQualities.map(([level, label]) => ({
+                    ...action(label, "player.configure", { level }),
+                    ...(level === current ? { subtitle: "已选择" } : {})
+                }))
+            ]);
+        }
+        case "player.configure":
+            return { type: "playback.options", options: { level: playbackQuality(params.level) } };
         case "media.resolve": {
             const id = trackId(params.trackId);
             if (!response) {
                 const request = accountRequest("/api/song/enhance/player/url/v1", {
-                    ids: "[" + id + "]", level: "standard", encodeType: "flac"
+                    ids: "[" + id + "]", level: playbackQuality(params.options?.level), encodeType: "flac"
                 }, session);
                 // MeiloX uses this desktop UA for web QR sessions. An iPhone UA with
                 // our PC EAPI envelope is rejected with -460, even when MUSIC_U is valid.
@@ -431,7 +466,7 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             if (!session) return { type: "unavailable" };
             const id = trackId(params.trackId);
             if (!response) return accountRequest("/api/song/enhance/download/url/v1", {
-                id: Number(id), level: "standard", immerseType: "c51"
+                id: Number(id), level: playbackQuality(params.options?.level), immerseType: "c51"
             }, session);
             const body = json(response);
             const item = body.data;

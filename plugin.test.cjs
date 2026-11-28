@@ -326,3 +326,31 @@ test("room song details retain album artwork without granting other image origin
         "https://p3.music.126.net/album.jpg?param=512y512");
     assert.equal(finish("https://other.example.com/album.jpg").tracks[0].artwork, undefined);
 });
+
+
+test("player menu declares native download and quality actions for the current track", () => {
+    const track = { id: "123", title: "Song", artist: "Artist" };
+    const menu = run("player.menu", { trackId: "123", track, options: { level: "lossless" } });
+    assert.equal(menu.blocks[0].type, "offline.track");
+    assert.deepEqual(menu.blocks[0].track, track);
+    assert.equal(menu.blocks[1].icon, "quality");
+    assert.equal(menu.blocks[1].action.operation, "player.quality");
+    assert.equal(menu.blocks[1].label, "音质：无损");
+    const cached = run("player.menu", { trackId: "123", track, cached: true });
+    assert.equal(cached.blocks.length, 1);
+    assert.throws(() => run("player.menu", { trackId: "456", track }));
+});
+
+test("quality selection produces public preferences and authenticates requests at that quality", () => {
+    const page = run("player.quality", { trackId: "123", options: { level: "lossless" } });
+    const selected = page.blocks.find(block => block.action?.params.level === "lossless");
+    assert.equal(selected.subtitle, "已选择");
+    const config = run(selected.action.operation, selected.action.params);
+    assert.deepEqual(config, { type: "playback.options", options: { level: "lossless" } });
+    const options = config.options;
+    for (const operation of ["media.resolve", "media.download"]) {
+        const request = run(operation, { trackId: "123", options }, { session: ticket });
+        assert.equal(payload(request.request).level, "lossless");
+    }
+    assert.throws(() => run("player.configure", { level: "bogus" }));
+});
