@@ -943,32 +943,34 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "playlist.get": {
             const rawPid = String(params.playlistId ?? params.id ?? "").trim();
+            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
+            const pageLimit = 100;
             if (rawPid === "history") {
                 if (!session) throw new Error("Sign-in required");
-                if (!response) return accountRequest("/api/play-record/song/list", { limit: 50 }, session, { step: "recentSongs" });
+                if (!response) return accountRequest("/api/play-record/song/list", { limit: 100 }, session, { step: "recentSongs" });
                 const body = json(response);
                 if (body.code !== 200) throw new Error("Recent songs unavailable");
                 const rows = body.data?.list ?? body.list ?? [];
+                const pageRows = rows.slice(offset, offset + pageLimit);
                 const tracks = [];
-                for (const row of rows) {
+                for (const row of pageRows) {
                     try {
                         tracks.push(trackOf(row?.data ?? row?.song ?? row));
                     } catch (_) {
                     }
                 }
+                const firstArtwork = tracks[0]?.artwork ?? (rows[0] ? artworkOf(rows[0]?.data ?? rows[0]?.song ?? rows[0]) : undefined);
                 return {
                     type: "playlist",
                     id: "history",
                     title: "历史记录",
                     subtitle: "最近播放",
-                    artwork: tracks[0]?.artwork,
+                    artwork: firstArtwork,
                     tracks,
-                    hasMore: false
+                    hasMore: offset + pageRows.length < rows.length
                 };
             }
             const pid = trackId(rawPid);
-            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
-            const pageLimit = 100;
             if (!response) {
                 return eapiCall("/api/v6/playlist/detail", { id: pid, n: offset === 0 ? pageLimit : 1, s: 0 }, session, {
                     step: "playlistDetail",
