@@ -128,34 +128,63 @@ function playlistCardOf(row) {
     return card;
 }
 
-function homeFeedResult(playlists, dailyArtwork, session) {
+function homeFeedResult(playlists, extra, session) {
+    const info = typeof extra === "string" || extra == null ? { dailyArtwork: extra } : extra;
     const sections = [];
     if (session) {
+        const cards = [{
+            id: "daily",
+            kind: "daily",
+            title: "每日推荐",
+            subtitle: "根据你的音乐口味每日更新",
+            ...(info.dailyArtwork ? { artwork: info.dailyArtwork } : {}),
+            ...(info.dailyCount > 0 ? { trackCount: info.dailyCount } : {}),
+            action: { operation: "feed.dailyTracks", params: {} }
+        }];
+        if (info.likedCard) cards.push(info.likedCard);
+        cards.push({
+            id: "history",
+            kind: "playlist",
+            playlistId: "history",
+            title: "历史记录",
+            subtitle: "最近播放",
+            ...(info.historyArtwork ? { artwork: info.historyArtwork } : {}),
+            ...(info.historyCount > 0 ? { trackCount: info.historyCount } : {}),
+            action: { operation: "playlist.get", params: { playlistId: "history" } }
+        });
         sections.push({
             id: "shortcuts",
             title: "",
             layout: "actions",
-            cards: [{
-                id: "daily",
-                kind: "daily",
-                title: "每日推荐",
-                subtitle: "根据你的音乐口味每日更新",
-                ...(dailyArtwork ? { artwork: dailyArtwork } : {}),
-                action: { operation: "feed.dailyTracks", params: {} }
-            }]
+            cards
         });
     } else {
+        const hot = info.charts?.["3778678"];
+        const soar = info.charts?.["19723756"];
         sections.push({
             id: "shortcuts",
             title: "",
             layout: "actions",
-            cards: [{
-                id: "hot-chart",
-                kind: "playlist",
-                playlistId: "3778678",
-                title: "云音乐热歌榜",
-                subtitle: "每日热门流行金曲排行"
-            }]
+            cards: [
+                {
+                    id: "hot-chart",
+                    kind: "playlist",
+                    playlistId: "3778678",
+                    title: hot?.title || "云音乐热歌榜",
+                    subtitle: hot?.subtitle || "每日热门流行金曲排行",
+                    ...(hot?.artwork ? { artwork: hot.artwork } : {}),
+                    ...(hot?.trackCount > 0 ? { trackCount: hot.trackCount } : {})
+                },
+                {
+                    id: "soar-chart",
+                    kind: "playlist",
+                    playlistId: "19723756",
+                    title: soar?.title || "云音乐飙升榜",
+                    subtitle: soar?.subtitle || "每日热度飙升榜单",
+                    ...(soar?.artwork ? { artwork: soar.artwork } : {}),
+                    ...(soar?.trackCount > 0 ? { trackCount: soar.trackCount } : {})
+                }
+            ]
         });
     }
     if (playlists.length) {
@@ -289,6 +318,29 @@ function cacheUserId(session, userId) {
     if (key && userId) cache.set(key, String(userId), 30 * 60 * 1000);
 }
 
+function dailyCacheKey(session) {
+    const u = userCacheKey(session);
+    return u ? "daily:" + u : null;
+}
+
+function cachedDailyInfo(session) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? dailyCacheKey(session) : null;
+    const value = key ? cache.get(key) : null;
+    return value && typeof value === "object" ? value : null;
+}
+
+function cacheDailyInfo(session, artwork, count) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? dailyCacheKey(session) : null;
+    if (!key) return;
+    const prev = cachedDailyInfo(session) || {};
+    cache.set(key, {
+        artwork: artwork || prev.artwork || null,
+        count: Number(count) > 0 ? Math.trunc(Number(count)) : (prev.count || 0)
+    }, 30 * 60 * 1000);
+}
+
 function position(value) {
     const ms = Number(value);
     return Number.isFinite(ms) ? Math.min(86400000, Math.max(0, Math.trunc(ms))) : 0;
@@ -405,8 +457,16 @@ function roomStep(operation, params, session, response, state) {
         }
         case "userPlaylists": {
             const rows = (body.playlist ?? []).slice(0, 20);
+            const daily = cachedDailyInfo(session);
             const items = [
-                { id: "daily", kind: "daily", title: "每日推荐", subtitle: "根据你的音乐口味每日更新", trackCount: 0 },
+                {
+                    id: "daily",
+                    kind: "daily",
+                    title: "每日推荐",
+                    subtitle: "根据你的音乐口味每日更新",
+                    trackCount: daily?.count || 0,
+                    ...(daily?.artwork ? { artwork: daily.artwork } : {})
+                },
                 ...rows.map(row => {
                     const count = Math.max(0, Math.trunc(Number(row.trackCount) || 0));
                     const artwork = artworkUrl(row.coverImgUrl ?? row.picUrl, 256);
@@ -556,70 +616,202 @@ function roomTracks(room, ids, playback, known, session) {
         { step: "details", room, ids, playback });
 }
 
-function fastHomeFeed(session) {
-    const reqs = session
-        ? [
-            accountRequest("/api/v1/discovery/recommend/resource", {}, session).request,
-            accountRequest("/api/v3/discovery/recommend/songs", {}, session).request
-        ]
-        : [
-            eapi("/api/personalized/playlist", { limit: 6, total: true, n: 1000 },
-                { device: newDevice(), cookies: {} }).request
-        ];
-    const replies = typeof globalThis.wrHost.httpAll === "function"
+function hostHttpAll(reqs) {
+    if (!reqs.length) return [];
+    return typeof globalThis.wrHost.httpAll === "function"
         ? globalThis.wrHost.httpAll(reqs)
         : reqs.map(req => globalThis.wrHost.http(req));
+}
 
-    const plBody = safeJson(replies[0]);
+function applyPlaylistDetail(card, detailBody) {
+    const pl = detailBody?.code === 200 ? detailBody.playlist : null;
+    if (!pl) return card;
+    const updated = { ...card };
+    const name = String(pl.name || "").trim().slice(0, 80);
+    if (name) updated.title = name;
+    const art = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
+    if (art) updated.artwork = art;
+    const sub = String(pl.creator?.nickname || card.subtitle || "").trim().slice(0, 120);
+    if (sub) updated.subtitle = sub;
+    const count = Math.trunc(Number(pl.trackCount ?? pl.trackIds?.length));
+    if (Number.isInteger(count) && count > 0) updated.trackCount = count;
+    return updated;
+}
+
+function buildLikedCard(playlistBody, uid) {
+    const rows = playlistBody?.code === 200 ? (playlistBody.playlist ?? []) : [];
+    const liked = rows.find(row => row?.specialType === 5)
+        ?? rows.find(row => !uid || String(row?.creator?.userId ?? row?.userId) === String(uid))
+        ?? rows[0];
+    if (!liked?.id) return null;
+    const pid = trackId(liked.id);
+    const count = Math.trunc(Number(liked.trackCount));
+    const art = artworkUrl(liked.coverImgUrl ?? liked.picUrl);
+    return {
+        id: "liked",
+        kind: "playlist",
+        playlistId: pid,
+        title: String(liked.name || "我喜欢的音乐").slice(0, 80),
+        subtitle: "我喜欢的音乐",
+        ...(art ? { artwork: art } : {}),
+        ...(Number.isInteger(count) && count > 0 ? { trackCount: count } : {}),
+        action: { operation: "playlist.get", params: { playlistId: pid } }
+    };
+}
+
+function fastHomeFeed(session) {
+    if (!session) {
+        const res = globalThis.wrHost.http(
+            eapi("/api/personalized/playlist", { limit: 6, total: true, n: 1000 },
+                { device: newDevice(), cookies: {} }).request
+        );
+        const plBody = safeJson(res);
+        const plRows = plBody?.code === 200 ? (plBody.recommend ?? plBody.result ?? []) : [];
+        let playlists = [];
+        for (const row of plRows.slice(0, 6)) {
+            try { playlists.push(playlistCardOf(row)); } catch (_) {}
+        }
+        const chartIds = ["3778678", "19723756"];
+        const allIds = [...playlists.map(p => p.playlistId), ...chartIds];
+        const detailReplies = hostHttpAll(allIds.map(id =>
+            eapiCall("/api/v6/playlist/detail", { id, n: 0, s: 0 }, null).request
+        ));
+        playlists = playlists.map((card, i) => applyPlaylistDetail(card, safeJson(detailReplies[i])));
+        const charts = {};
+        chartIds.forEach((cid, idx) => {
+            const detail = safeJson(detailReplies[playlists.length + idx]);
+            charts[cid] = applyPlaylistDetail({ playlistId: cid }, detail);
+        });
+        return homeFeedResult(playlists, { charts }, session);
+    }
+
+    const uid = cachedUserId(session);
+    const round1Reqs = [
+        accountRequest("/api/v1/discovery/recommend/resource", {}, session).request,
+        accountRequest("/api/v3/discovery/recommend/songs", {}, session).request,
+        accountRequest("/api/record/recent/song", { limit: 20 }, session).request,
+        uid
+            ? accountRequest("/api/user/playlist", { uid, offset: 0, limit: 10 }, session).request
+            : accountRequest("/api/w/nuser/account/get", {}, session).request
+    ];
+    const r1 = hostHttpAll(round1Reqs);
+
+    const plBody = safeJson(r1[0]);
     const plRows = plBody?.code === 200 ? (plBody.recommend ?? plBody.result ?? []) : [];
-    const playlists = [];
+    let playlists = [];
     for (const row of plRows.slice(0, 6)) {
+        try { playlists.push(playlistCardOf(row)); } catch (_) {}
+    }
+
+    const dailyBody = safeJson(r1[1]);
+    const dailyRows = dailyBody?.code === 200 ? (dailyBody.data?.dailySongs ?? dailyBody.recommend ?? []) : [];
+    let dailyArtwork;
+    for (const row of dailyRows) {
+        const art = artworkOf(row);
+        if (art) { dailyArtwork = art; break; }
+    }
+    const dailyCount = dailyRows.length;
+    cacheDailyInfo(session, dailyArtwork, dailyCount);
+
+    const recentBody = safeJson(r1[2]);
+    const recentRows = recentBody?.code === 200 ? (recentBody.data?.list ?? recentBody.list ?? []) : [];
+    let historyArtwork;
+    for (const row of recentRows) {
+        const art = artworkOf(row?.data ?? row?.song ?? row);
+        if (art) { historyArtwork = art; break; }
+    }
+    const historyCount = Math.max(recentRows.length, Math.trunc(Number(recentBody?.data?.total) || 0));
+
+    let resolvedUid = uid;
+    let likedCard = null;
+    const fourthBody = safeJson(r1[3]);
+    if (uid) {
+        likedCard = buildLikedCard(fourthBody, uid);
+    } else if (fourthBody?.code === 200) {
         try {
-            playlists.push(playlistCardOf(row));
+            resolvedUid = trackId(fourthBody.profile?.userId ?? fourthBody.account?.id);
+            cacheUserId(session, resolvedUid);
         } catch (_) {
+            resolvedUid = null;
         }
     }
 
-    let dailyArtwork;
-    if (session) {
+    const round2Reqs = playlists.map(card =>
+        eapiCall("/api/v6/playlist/detail", { id: card.playlistId, n: 0, s: 0 }, session).request
+    );
+    const needLikedFetch = !uid && resolvedUid;
+    if (needLikedFetch) {
+        round2Reqs.push(accountRequest("/api/user/playlist", { uid: resolvedUid, offset: 0, limit: 10 }, session).request);
+    }
+    if (round2Reqs.length) {
+        const r2 = hostHttpAll(round2Reqs);
+        playlists = playlists.map((card, i) => applyPlaylistDetail(card, safeJson(r2[i])));
+        if (needLikedFetch) {
+            likedCard = buildLikedCard(safeJson(r2[playlists.length]), resolvedUid);
+        }
+    }
+
+    return homeFeedResult(playlists, {
+        dailyArtwork,
+        dailyCount,
+        likedCard,
+        historyArtwork,
+        historyCount
+    }, session);
+}
+
+function fastRoomPlaylists(session) {
+    let uid = cachedUserId(session);
+    if (!uid) {
+        const acctBody = json(globalThis.wrHost.http(accountRequest("/api/w/nuser/account/get", {}, session).request));
+        uid = trackId(acctBody.profile?.userId ?? acctBody.account?.id);
+        cacheUserId(session, uid);
+    }
+    const cachedDaily = cachedDailyInfo(session);
+    const reqs = [accountRequest("/api/user/playlist", { uid, offset: 0, limit: 30 }, session).request];
+    if (!cachedDaily?.artwork) {
+        reqs.push(accountRequest("/api/v3/discovery/recommend/songs", {}, session).request);
+    }
+    const replies = hostHttpAll(reqs);
+    const plBody = json(replies[0]);
+    if (plBody.code !== 200) throw new Error("Playlists unavailable");
+    let dailyArtwork = cachedDaily?.artwork || null;
+    let dailyCount = cachedDaily?.count || 0;
+    if (replies[1]) {
         const dailyBody = safeJson(replies[1]);
         const dailyRows = dailyBody?.code === 200 ? (dailyBody.data?.dailySongs ?? dailyBody.recommend ?? []) : [];
+        dailyCount = dailyRows.length;
         for (const row of dailyRows) {
             const art = artworkOf(row);
-            if (art) {
-                dailyArtwork = art;
-                break;
-            }
+            if (art) { dailyArtwork = art; break; }
         }
-        const radarIndex = playlists.findIndex(pl =>
-            pl.playlistId === "3136952023" ||
-            pl.title === "私人雷达" ||
-            String(pl.subtitle || "").includes("私人雷达")
-        );
-        if (radarIndex >= 0) {
-            const radarReq = eapiCall("/api/v6/playlist/detail", {
-                id: playlists[radarIndex].playlistId,
-                n: 0,
-                s: 0
-            }, session).request;
-            const radarBody = safeJson(globalThis.wrHost.http(radarReq));
-            const pl = radarBody?.code === 200 ? radarBody.playlist : null;
-            if (pl) {
-                const current = playlists[radarIndex];
-                const updated = { ...current };
-                const name = String(pl.name || "").trim().slice(0, 80);
-                if (name) updated.title = name;
-                const art = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
-                if (art) updated.artwork = art;
-                const sub = String(pl.creator?.nickname || current.subtitle || "").trim().slice(0, 120);
-                if (sub) updated.subtitle = sub;
-                const count = Math.trunc(Number(pl.trackCount ?? pl.trackIds?.length));
-                if (Number.isInteger(count) && count > 0) updated.trackCount = count;
-                playlists[radarIndex] = updated;
-            }
-        }
+        cacheDailyInfo(session, dailyArtwork, dailyCount);
     }
-    return homeFeedResult(playlists, dailyArtwork, session);
+    const rows = (plBody.playlist ?? []).slice(0, 20);
+    const items = [
+        {
+            id: "daily",
+            kind: "daily",
+            title: "每日推荐",
+            subtitle: "根据你的音乐口味每日更新",
+            trackCount: dailyCount,
+            ...(dailyArtwork ? { artwork: dailyArtwork } : {})
+        },
+        ...rows.map(row => {
+            const count = Math.max(0, Math.trunc(Number(row.trackCount) || 0));
+            const artwork = artworkUrl(row.coverImgUrl ?? row.picUrl, 256);
+            return {
+                id: trackId(row.id),
+                kind: "playlist",
+                playlistId: trackId(row.id),
+                title: String(row.name || "歌单").slice(0, 80),
+                subtitle: `${count} 首`,
+                trackCount: count,
+                ...(artwork ? { artwork } : {})
+            };
+        })
+    ];
+    return { type: "playlists", items };
 }
 
 function dispatchOperation({ operation, params, session, response, continuation }) {
@@ -739,6 +931,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 } catch (_) {
                 }
             }
+            cacheDailyInfo(session, tracks[0]?.artwork, tracks.length);
             return {
                 type: "playlist",
                 id: "daily",
@@ -749,7 +942,31 @@ function dispatchOperation({ operation, params, session, response, continuation 
             };
         }
         case "playlist.get": {
-            const pid = trackId(params.playlistId ?? params.id);
+            const rawPid = String(params.playlistId ?? params.id ?? "").trim();
+            if (rawPid === "history") {
+                if (!session) throw new Error("Sign-in required");
+                if (!response) return accountRequest("/api/record/recent/song", { limit: 100 }, session, { step: "recentSongs" });
+                const body = json(response);
+                if (body.code !== 200) throw new Error("Recent songs unavailable");
+                const rows = body.data?.list ?? body.list ?? [];
+                const tracks = [];
+                for (const row of rows) {
+                    try {
+                        tracks.push(trackOf(row?.data ?? row?.song ?? row));
+                    } catch (_) {
+                    }
+                }
+                return {
+                    type: "playlist",
+                    id: "history",
+                    title: "历史记录",
+                    subtitle: "最近播放",
+                    artwork: tracks[0]?.artwork,
+                    tracks,
+                    hasMore: false
+                };
+            }
+            const pid = trackId(rawPid);
             const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
             const pageLimit = 100;
             if (!response) {
@@ -995,6 +1212,10 @@ globalThis.wearRipple = input => {
     if (globalThis.wrHost?.http && !input?.response && !input?.continuation) {
         if (input.operation === "feed.home") {
             return fastHomeFeed(input.session);
+        }
+        if (input.operation === "room.playlists") {
+            if (!input.session) throw new Error("Sign-in required");
+            return fastRoomPlaylists(input.session);
         }
         let current = input;
         for (let step = 0; step < 8; step++) {

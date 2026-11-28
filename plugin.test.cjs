@@ -602,16 +602,53 @@ test("wrHost fast path uses native crypto, parallel httpAll, and userId cache ac
     const sandbox = vm.createContext({
         wrHost: makeHost(path => {
             if (path === "/eapi/v1/discovery/recommend/resource") {
-                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, recommend: [{ id: 10, name: "推荐歌单A", picUrl: "http://p1.music.126.net/a.jpg", trackCount: 12 }] }) };
+                return {
+                    status: 200, headers: {}, body: JSON.stringify({
+                        code: 200,
+                        recommend: [{ id: 10, name: "日系私人雷达", picUrl: "http://p1.music.126.net/stale.jpg", trackCount: 55 }]
+                    })
+                };
             }
             if (path === "/eapi/v3/discovery/recommend/songs") {
                 return { status: 200, headers: {}, body: JSON.stringify({ code: 200, data: { dailySongs: [{ id: 1, name: "Daily", al: { picUrl: "http://p1.music.126.net/daily.jpg" } }] } }) };
+            }
+            if (path === "/eapi/record/recent/song") {
+                return {
+                    status: 200, headers: {}, body: JSON.stringify({
+                        code: 200,
+                        data: {
+                            total: 45,
+                            list: [{
+                                data: { id: 505, name: "最近曲目", ar: [{ name: "歌手X" }], al: { picUrl: "http://p1.music.126.net/recent.jpg" } }
+                            }]
+                        }
+                    })
+                };
+            }
+            if (path === "/eapi/v6/playlist/detail") {
+                return {
+                    status: 200, headers: {}, body: JSON.stringify({
+                        code: 200,
+                        playlist: {
+                            id: 10,
+                            name: "日系私人雷达｜最懂你的日系推荐",
+                            coverImgUrl: "http://p2.music.126.net/fresh.jpg",
+                            creator: { nickname: "云音乐官方歌单" },
+                            trackCount: 35
+                        }
+                    })
+                };
             }
             if (path === "/eapi/w/nuser/account/get") {
                 return { status: 200, headers: {}, body: JSON.stringify({ code: 200, profile: { userId: 777 } }) };
             }
             if (path === "/eapi/user/playlist") {
-                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, playlist: [{ id: 88, name: "我的歌单", trackCount: 5 }] }) };
+                return {
+                    status: 200, headers: {}, body: JSON.stringify({
+                        code: 200,
+                        playlist: [{ id: 88, specialType: 5, name: "我喜欢的音乐", coverImgUrl: "http://p1.music.126.net/liked.jpg", trackCount: 84 }]
+                    })
+                };
             }
             if (path === "/eapi/listen/together/sync/playlist/get") {
                 return {
@@ -631,11 +668,33 @@ test("wrHost fast path uses native crypto, parallel httpAll, and userId cache ac
 
     const homeRes = JSON.parse(JSON.stringify(sandbox.wearRipple({ operation: "feed.home", params: {}, session: ticket })));
     assert.equal(homeRes.type, "home");
-    assert.deepEqual(batchCounts, [2]);
+    assert.deepEqual(batchCounts, [4, 2]);
+    // Shortcuts: daily, liked, history
+    assert.deepEqual(homeRes.sections[0].cards.map(c => c.id), ["daily", "liked", "history"]);
     assert.equal(homeRes.sections[0].cards[0].artwork, "https://p1.music.126.net/daily.jpg?param=512y512");
+    assert.equal(homeRes.sections[0].cards[0].trackCount, 1);
+    assert.equal(homeRes.sections[0].cards[1].playlistId, "88");
+    assert.equal(homeRes.sections[0].cards[1].artwork, "https://p1.music.126.net/liked.jpg?param=512y512");
+    assert.equal(homeRes.sections[0].cards[2].artwork, "https://p1.music.126.net/recent.jpg?param=512y512");
+    assert.equal(homeRes.sections[0].cards[2].trackCount, 45);
+    // Home playlists match playlist.get detail metadata (cover, title, count)
     assert.equal(homeRes.sections[1].cards[0].playlistId, "10");
+    assert.equal(homeRes.sections[1].cards[0].artwork, "https://p2.music.126.net/fresh.jpg?param=512y512");
+    assert.equal(homeRes.sections[1].cards[0].trackCount, 35);
+
+    const historyRes = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "playlist.get",
+        params: { playlistId: "history" },
+        session: ticket
+    })));
+    assert.equal(historyRes.type, "playlist");
+    assert.equal(historyRes.id, "history");
+    assert.equal(historyRes.tracks[0].id, "505");
 
     const plRes = JSON.parse(JSON.stringify(sandbox.wearRipple({ operation: "room.playlists", params: {}, session: ticket })));
+    assert.equal(plRes.items[0].id, "daily");
+    assert.equal(plRes.items[0].artwork, "https://p1.music.126.net/daily.jpg?param=512y512");
+    assert.equal(plRes.items[0].trackCount, 1);
     assert.equal(plRes.items[1].playlistId, "88");
 
     // Second call (room.queueNext) skips /eapi/w/nuser/account/get thanks to wrHost.cache uid!
