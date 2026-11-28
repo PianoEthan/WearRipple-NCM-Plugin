@@ -558,3 +558,93 @@ test("room member profiles, user playlists, and insert-next queue command work a
     });
     assert.deepEqual(qDone, { type: "queued", trackId: "303" });
 });
+
+test("wrHost fast path uses native crypto, parallel httpAll, and userId cache across room calls", () => {
+    const seenPaths = [];
+    const batchCounts = [];
+    const cacheMap = new Map();
+
+    function makeHost(responder) {
+        return {
+            version: 1,
+            http(req) {
+                payload(req);
+                const path = new URL(req.url).pathname;
+                seenPaths.push(path);
+                return responder(path, req);
+            },
+            httpAll(reqs) {
+                batchCounts.push(reqs.length);
+                return reqs.map(req => {
+                    payload(req);
+                    const path = new URL(req.url).pathname;
+                    seenPaths.push(path);
+                    return responder(path, req);
+                });
+            },
+            crypto: {
+                md5(text) {
+                    return createHash("md5").update(String(text)).digest("hex");
+                },
+                aesEcbEncryptHex(text, key) {
+                    const cipher = createCipheriv("aes-128-ecb", Buffer.from(String(key)), null);
+                    return Buffer.concat([cipher.update(String(text)), cipher.final()]).toString("hex").toUpperCase();
+                }
+            },
+            cache: {
+                get(k) { return cacheMap.has(k) ? cacheMap.get(k) : null; },
+                set(k, v) { cacheMap.set(k, v); },
+                remove(k) { cacheMap.delete(k); }
+            }
+        };
+    }
+
+    const sandbox = vm.createContext({
+        wrHost: makeHost(path => {
+            if (path === "/eapi/v1/discovery/recommend/resource") {
+                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, recommend: [{ id: 10, name: "推荐歌单A", picUrl: "http://p1.music.126.net/a.jpg", trackCount: 12 }] }) };
+            }
+            if (path === "/eapi/v3/discovery/recommend/songs") {
+                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, data: { dailySongs: [{ id: 1, name: "Daily", al: { picUrl: "http://p1.music.126.net/daily.jpg" } }] } }) };
+            }
+            if (path === "/eapi/w/nuser/account/get") {
+                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, profile: { userId: 777 } }) };
+            }
+            if (path === "/eapi/user/playlist") {
+                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, playlist: [{ id: 88, name: "我的歌单", trackCount: 5 }] }) };
+            }
+            if (path === "/eapi/listen/together/sync/playlist/get") {
+                return {
+                    status: 200, headers: {}, body: JSON.stringify({
+                        code: 200,
+                        data: { playCommand: { targetSongId: 101, serverSeq: 1 }, playlist: { displayList: [101], randomList: [101], version: [] } }
+                    })
+                };
+            }
+            if (path === "/eapi/listen/together/sync/list/command/report") {
+                return { status: 200, headers: {}, body: JSON.stringify({ code: 200, data: { result: true } }) };
+            }
+            throw new Error("Unexpected path: " + path);
+        })
+    });
+    source.runInContext(sandbox);
+
+    const homeRes = JSON.parse(JSON.stringify(sandbox.wearRipple({ operation: "feed.home", params: {}, session: ticket })));
+    assert.equal(homeRes.type, "home");
+    assert.deepEqual(batchCounts, [2]);
+    assert.equal(homeRes.sections[0].cards[0].artwork, "https://p1.music.126.net/daily.jpg?param=512y512");
+    assert.equal(homeRes.sections[1].cards[0].playlistId, "10");
+
+    const plRes = JSON.parse(JSON.stringify(sandbox.wearRipple({ operation: "room.playlists", params: {}, session: ticket })));
+    assert.equal(plRes.items[1].playlistId, "88");
+
+    // Second call (room.queueNext) skips /eapi/w/nuser/account/get thanks to wrHost.cache uid!
+    seenPaths.length = 0;
+    const queueRes = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "room.queueNext",
+        params: { roomId: "room:123", trackId: "303" },
+        session: ticket
+    })));
+    assert.deepEqual(queueRes, { type: "queued", trackId: "303" });
+    assert.ok(!seenPaths.includes("/eapi/w/nuser/account/get"));
+});

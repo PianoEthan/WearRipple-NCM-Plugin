@@ -64,11 +64,17 @@ function eapi(path, values, context, continuation = {}) {
     };
     for (const key of ["MUSIC_U", "MUSIC_A", "NMTID"]) if (cookies[key]) header[key] = cookies[key];
     const json = sortedJson({ ...values, header, e_r: false });
-    const digest = CryptoJS.MD5("nobody" + path + "use" + json + "md5forencrypt").toString();
+    const hostCrypto = globalThis.wrHost?.crypto;
+    const digestInput = "nobody" + path + "use" + json + "md5forencrypt";
+    const digest = hostCrypto?.md5
+        ? hostCrypto.md5(digestInput)
+        : CryptoJS.MD5(digestInput).toString();
     const plaintext = path + "-36cd479b6b5-" + json + "-36cd479b6b5-" + digest;
-    const encrypted = CryptoJS.AES.encrypt(plaintext, CryptoJS.enc.Utf8.parse("e82ckenh8dichen8"), {
-        mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7
-    }).ciphertext.toString(CryptoJS.enc.Hex).toUpperCase();
+    const encrypted = hostCrypto?.aesEcbEncryptHex
+        ? hostCrypto.aesEcbEncryptHex(plaintext, "e82ckenh8dichen8")
+        : CryptoJS.AES.encrypt(plaintext, CryptoJS.enc.Utf8.parse("e82ckenh8dichen8"), {
+            mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7
+        }).ciphertext.toString(CryptoJS.enc.Hex).toUpperCase();
     return {
         type: "http",
         request: {

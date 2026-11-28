@@ -268,6 +268,27 @@ function roomStatus(session) {
     return accountRequest(roomApi + "/status/get", {}, session, { step: "status" });
 }
 
+function userCacheKey(session) {
+    const token = session ? credentials(session).cookies.MUSIC_U : "";
+    if (!token) return null;
+    const hash = globalThis.wrHost?.crypto?.md5 ? globalThis.wrHost.crypto.md5(token) : token.slice(-32);
+    return "uid:" + hash;
+}
+
+function cachedUserId(session) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? userCacheKey(session) : null;
+    if (!key) return null;
+    const value = cache.get(key);
+    return typeof value === "string" && /^[1-9][0-9]{0,14}$/.test(value) ? value : null;
+}
+
+function cacheUserId(session, userId) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? userCacheKey(session) : null;
+    if (key && userId) cache.set(key, String(userId), 30 * 60 * 1000);
+}
+
 function position(value) {
     const ms = Number(value);
     return Number.isFinite(ms) ? Math.min(86400000, Math.max(0, Math.trunc(ms))) : 0;
@@ -316,12 +337,24 @@ function roomStep(operation, params, session, response, state) {
                 }, session, { step: "heartbeat" });
             }
             return roomStatus(session);
-        case "room.playlists":
+        case "room.playlists": {
+            const userId = cachedUserId(session);
+            if (userId) {
+                return accountRequest("/api/user/playlist", { uid: userId, offset: 0, limit: 30 },
+                    session, { step: "userPlaylists" });
+            }
             return accountRequest("/api/w/nuser/account/get", {}, session, { step: "playlistAccount" });
-        case "room.queueNext":
+        }
+        case "room.queueNext": {
             roomIdOf(params.roomId);
             trackId(params.trackId);
+            const userId = cachedUserId(session);
+            if (userId) {
+                return accountRequest(roomApi + "/sync/playlist/get", { roomId: roomIdOf(params.roomId) },
+                    session, { step: "queueLoad", userId });
+            }
             return accountRequest("/api/w/nuser/account/get", {}, session, { step: "queueAccount" });
+        }
         case "room.resume":
             return roomStatus(session);
         case "room.control":
@@ -349,6 +382,7 @@ function roomStep(operation, params, session, response, state) {
         }
         case "seedAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
+            cacheUserId(session, userId);
             const allIds = [...new Set(params.tracks.map(track => trackId(track.id)))];
             const selectedId = trackId(params.tracks[params.index].id);
             const selectedPos = allIds.indexOf(selectedId);
@@ -365,6 +399,7 @@ function roomStep(operation, params, session, response, state) {
         }
         case "playlistAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
+            cacheUserId(session, userId);
             return accountRequest("/api/user/playlist", { uid: userId, offset: 0, limit: 30 },
                 session, { step: "userPlaylists" });
         }
@@ -390,6 +425,7 @@ function roomStep(operation, params, session, response, state) {
         }
         case "queueAccount": {
             const userId = trackId(body.profile?.userId ?? body.account?.id);
+            cacheUserId(session, userId);
             return accountRequest(roomApi + "/sync/playlist/get", { roomId: roomIdOf(params.roomId) },
                 session, { step: "queueLoad", userId });
         }
@@ -520,7 +556,73 @@ function roomTracks(room, ids, playback, known, session) {
         { step: "details", room, ids, playback });
 }
 
-globalThis.wearRipple = ({ operation, params, session, response, continuation }) => {
+function fastHomeFeed(session) {
+    const reqs = session
+        ? [
+            accountRequest("/api/v1/discovery/recommend/resource", {}, session).request,
+            accountRequest("/api/v3/discovery/recommend/songs", {}, session).request
+        ]
+        : [
+            eapi("/api/personalized/playlist", { limit: 6, total: true, n: 1000 },
+                { device: newDevice(), cookies: {} }).request
+        ];
+    const replies = typeof globalThis.wrHost.httpAll === "function"
+        ? globalThis.wrHost.httpAll(reqs)
+        : reqs.map(req => globalThis.wrHost.http(req));
+
+    const plBody = safeJson(replies[0]);
+    const plRows = plBody?.code === 200 ? (plBody.recommend ?? plBody.result ?? []) : [];
+    const playlists = [];
+    for (const row of plRows.slice(0, 6)) {
+        try {
+            playlists.push(playlistCardOf(row));
+        } catch (_) {
+        }
+    }
+
+    let dailyArtwork;
+    if (session) {
+        const dailyBody = safeJson(replies[1]);
+        const dailyRows = dailyBody?.code === 200 ? (dailyBody.data?.dailySongs ?? dailyBody.recommend ?? []) : [];
+        for (const row of dailyRows) {
+            const art = artworkOf(row);
+            if (art) {
+                dailyArtwork = art;
+                break;
+            }
+        }
+        const radarIndex = playlists.findIndex(pl =>
+            pl.playlistId === "3136952023" ||
+            pl.title === "私人雷达" ||
+            String(pl.subtitle || "").includes("私人雷达")
+        );
+        if (radarIndex >= 0) {
+            const radarReq = eapiCall("/api/v6/playlist/detail", {
+                id: playlists[radarIndex].playlistId,
+                n: 0,
+                s: 0
+            }, session).request;
+            const radarBody = safeJson(globalThis.wrHost.http(radarReq));
+            const pl = radarBody?.code === 200 ? radarBody.playlist : null;
+            if (pl) {
+                const current = playlists[radarIndex];
+                const updated = { ...current };
+                const name = String(pl.name || "").trim().slice(0, 80);
+                if (name) updated.title = name;
+                const art = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
+                if (art) updated.artwork = art;
+                const sub = String(pl.creator?.nickname || current.subtitle || "").trim().slice(0, 120);
+                if (sub) updated.subtitle = sub;
+                const count = Math.trunc(Number(pl.trackCount ?? pl.trackIds?.length));
+                if (Number.isInteger(count) && count > 0) updated.trackCount = count;
+                playlists[radarIndex] = updated;
+            }
+        }
+    }
+    return homeFeedResult(playlists, dailyArtwork, session);
+}
+
+function dispatchOperation({ operation, params, session, response, continuation }) {
     if (operation.startsWith("room.")) return roomStep(operation, params, session, response, continuation);
     switch (operation) {
         case "ui.open":
@@ -535,6 +637,7 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
             if (body?.code !== 200 || !uid) {
                 return { type: "account", signedIn: false, name: "登录已过期", subtitle: "请重新扫码登录" };
             }
+            cacheUserId(session, uid);
             const name = String(profile.nickname || acct.userName || "网易云用户").slice(0, 80);
             const signature = String(profile.signature || "").trim();
             return {
@@ -886,4 +989,27 @@ globalThis.wearRipple = ({ operation, params, session, response, continuation })
         default:
             throw new Error("Unsupported operation");
     }
+}
+
+globalThis.wearRipple = input => {
+    if (globalThis.wrHost?.http && !input?.response && !input?.continuation) {
+        if (input.operation === "feed.home") {
+            return fastHomeFeed(input.session);
+        }
+        let current = input;
+        for (let step = 0; step < 8; step++) {
+            const out = dispatchOperation(current);
+            if (!out || out.type !== "http") return out;
+            const res = globalThis.wrHost.http(out.request);
+            current = {
+                operation: input.operation,
+                params: input.params,
+                session: input.session,
+                response: res,
+                continuation: out.continuation
+            };
+        }
+        throw new Error("Plugin request limit reached");
+    }
+    return dispatchOperation(input);
 };
