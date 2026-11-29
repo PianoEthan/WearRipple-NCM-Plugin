@@ -185,7 +185,39 @@ test("create room seeds the provider queue and selected song within four HTTP re
     assert.equal(command.targetSongId, "102");
     const room = request(step, { code: 200 });
     assert.equal(room.type, "room");
+    assert.equal(room.mode, "duo");
+    assert.ok(room.inviteText.startsWith("我的耳机分你一半，快来和我一起听歌吧！ " + room.inviteUrl));
     assert.deepEqual(room.members, ["开房人"]);
+
+    const multiStart = run("room.create", {
+        mode: "multi",
+        tracks: [{ id: "101", title: "曲一" }],
+        index: 0
+    }, { session: ticket });
+    assert.equal(payload(multiStart.request).roomType, 2);
+    assert.equal(payload(multiStart.request).multi, true);
+    const multiAccount = run("room.create", {
+        mode: "multi",
+        tracks: [{ id: "101", title: "曲一" }],
+        index: 0
+    }, { session: ticket, continuation: multiStart.continuation, body: { code: 200, data: { roomInfo: { ...info, roomType: 2, isMulti: true } } } });
+    const multiQueue = run("room.create", {
+        mode: "multi",
+        tracks: [{ id: "101", title: "曲一" }],
+        index: 0
+    }, { session: ticket, continuation: multiAccount.continuation, body: { code: 200, profile: { userId: 99 } } });
+    const multiCmd = run("room.create", {
+        mode: "multi",
+        tracks: [{ id: "101", title: "曲一" }],
+        index: 0
+    }, { session: ticket, continuation: multiQueue.continuation, body: { code: 200 } });
+    const multiRoom = run("room.create", {
+        mode: "multi",
+        tracks: [{ id: "101", title: "曲一" }],
+        index: 0
+    }, { session: ticket, continuation: multiCmd.continuation, body: { code: 200 } });
+    assert.equal(multiRoom.mode, "multi");
+    assert.ok(multiRoom.inviteText.startsWith("大家围坐听歌，快来加入吧！ " + multiRoom.inviteUrl));
 });
 
 test("joining uses a direct invite; room synchronization uses heartbeat and authoritative playback", () => {
@@ -201,6 +233,8 @@ test("joining uses a direct invite; room synchronization uses heartbeat and auth
         code: 200, data: { roomInfo: info }
     }, continuation: join.continuation });
     assert.equal(joined.id, "room:123");
+    const checkWithCopy = run("room.join", { invite: "我的耳机分你一半，快来和我一起听歌吧！ " + invite.invite }, { session: ticket });
+    assert.match(checkWithCopy.request.url, /\/room\/check$/);
 
     const params = { roomId: "room:123", local: { trackId: "101", positionMs: 5000, playing: true },
         knownTracks: [{ id: "101", title: "曲一", artist: "歌手" }] };

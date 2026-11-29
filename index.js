@@ -667,19 +667,49 @@ function roomIdOf(value) {
 }
 
 function invitation(value) {
-    const link = String(value ?? "").trim().replace("/listen-together/share/?", "/listen-together/share?");
-    if (!link.startsWith(invitePrefix)) throw new Error("Use a direct NetEase invitation link");
-    const query = Object.fromEntries(link.slice(invitePrefix.length).split("&").map(part => {
+    const raw = String(value ?? "").trim().replace("/listen-together/share/?", "/listen-together/share?");
+    const extracted = raw.match(/https:\/\/st\.music\.163\.com\/listen-together\/share\?[^\s"'<>]+/)?.[0] ?? raw;
+    if (!extracted.startsWith(invitePrefix)) throw new Error("Use a direct NetEase invitation link");
+    const query = Object.fromEntries(extracted.slice(invitePrefix.length).split("&").map(part => {
         const delimiter = part.indexOf("=");
         return [part.slice(0, delimiter), decodeURIComponent(part.slice(delimiter + 1))];
     }));
     return { roomId: roomIdOf(query.roomId), inviterId: trackId(query.inviterId) };
 }
 
-function roomDescription(info) {
+function detectRoomMode(info, fallbackMode = "duo") {
+    if (fallbackMode === "multi") return "multi";
+    if (!info || typeof info !== "object") return "duo";
+    const rawType = String(info.roomType ?? info.type ?? "").toUpperCase();
+    const users = Array.isArray(info.roomUsers) ? info.roomUsers : [];
+    if (
+        info.isMulti === true ||
+        info.multi === true ||
+        Number(info.roomType) === 2 ||
+        rawType.includes("MULTI") ||
+        rawType.includes("SALON") ||
+        rawType.includes("PARTY") ||
+        Number(info.maxUserCount ?? info.maxUsers ?? 0) > 2 ||
+        users.length > 2
+    ) {
+        return "multi";
+    }
+    return "duo";
+}
+
+function roomShareCopy(mode, inviteUrl) {
+    const prefix = mode === "multi"
+        ? "大家围坐听歌，快来加入吧！"
+        : "我的耳机分你一半，快来和我一起听歌吧！";
+    return `${prefix} ${inviteUrl}`;
+}
+
+function roomDescription(info, fallbackMode = "duo") {
     const users = (info.roomUsers ?? []).filter(user => user.userId).slice(0, 16);
+    const mode = detectRoomMode(info, fallbackMode);
     return {
         id: roomIdOf(info.roomId),
+        mode,
         members: users.map(user => String(user.nickname || "网易云用户").slice(0, 80)),
         memberProfiles: users.map(user => {
             const avatar = artworkUrl(user.avatarUrl, 128);
@@ -694,14 +724,18 @@ function roomDescription(info) {
 }
 
 function roomView(room, tracks = [], playback = null, session = null) {
-    const result = { type: "room", id: room.id, title: "网易云一起听", members: room.members, tracks };
+    const mode = room.mode === "multi" || room.members?.length > 2 ? "multi" : "duo";
+    const result = { type: "room", id: room.id, title: "网易云一起听", mode, members: room.members, tracks };
     if (room.memberProfiles) result.memberProfiles = room.memberProfiles;
     const uid = session ? cachedUserId(session) : null;
     if (room.creator && uid && room.creator === uid) result.isHost = true;
     if (playback) {
         result.playback = playback;
-        if (room.creator) result.inviteUrl = invitePrefix + "roomId=" + encodeURIComponent(room.id) +
-            "&inviterId=" + room.creator + "&songId=" + playback.trackId;
+        if (room.creator) {
+            result.inviteUrl = invitePrefix + "roomId=" + encodeURIComponent(room.id) +
+                "&inviterId=" + room.creator + "&songId=" + playback.trackId;
+            result.inviteText = roomShareCopy(mode, result.inviteUrl);
+        }
     }
     return result;
 }
@@ -816,7 +850,13 @@ function seedPlaylistRequest(room, userId, params) {
     };
     return {
         playlistParam,
-        continuation: { step: "seedQueue", room, tracks, selectedId, seedLocal }
+        continuation: {
+            step: "seedQueue",
+            room: { ...room, creator: room.creator || userId },
+            tracks,
+            selectedId,
+            seedLocal
+        }
     };
 }
 
@@ -842,9 +882,17 @@ function roomStep(operation, params, session, response, state) {
     if (operation === "room.menu") return roomMenu(session);
     if (!session) throw new Error("Sign-in required");
     if (!response) switch (operation) {
-        case "room.create":
+        case "room.create": {
             if (!Array.isArray(params.tracks) || !params.tracks[params.index]) throw new Error("Choose a track first");
-            return accountRequest(roomApi + "/room/create", { refer: "songplay_more" }, session, { step: "create" });
+            const multi = params.mode === "multi" || params.multi === true || Number(params.roomType) === 2;
+            const createArgs = multi
+                ? { refer: "songplay_more", roomType: 2, multi: true }
+                : { refer: "songplay_more" };
+            return accountRequest(roomApi + "/room/create", createArgs, session, {
+                step: "create",
+                mode: multi ? "multi" : "duo"
+            });
+        }
         case "room.join":
             return accountRequest(roomApi + "/room/check", { roomId: invitation(params.invite).roomId }, session, { step: "joinCheck" });
         case "room.sync":
@@ -895,7 +943,7 @@ function roomStep(operation, params, session, response, state) {
     }
     switch (state.step) {
         case "create": {
-            const room = roomDescription(body.data?.roomInfo);
+            const room = roomDescription(body.data?.roomInfo, state.mode);
             const cachedUid = globalThis.wrHost?.http ? cachedUserId(session) : null;
             if (cachedUid) {
                 const req = seedPlaylistRequest(room, cachedUid, params);
@@ -1005,9 +1053,16 @@ function roomStep(operation, params, session, response, state) {
                 });
         }
         case "seedCommand": {
-            if (!globalThis.wrHost?.http) return roomView(state.room);
             const initialPos = position(state.seedLocal?.positionMs);
             const initialPlaying = state.seedLocal?.playing !== false;
+            if (!globalThis.wrHost?.http) {
+                return roomView(
+                    state.room,
+                    state.tracks ?? [],
+                    { trackId: state.selectedId, positionMs: initialPos, playing: initialPlaying, revision: 0 },
+                    session
+                );
+            }
             if (initialPos > 0) {
                 safeJson(globalThis.wrHost.http(reportCommand(
                     state.room.id,
