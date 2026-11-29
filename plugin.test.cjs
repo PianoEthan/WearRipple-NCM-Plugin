@@ -749,3 +749,122 @@ test("wrHost fast path uses native crypto, parallel httpAll, and userId cache ac
     assert.equal(parsedCmd.progress, 42500);
     assert.equal(parsedCmd.playStatus, "PLAY");
 });
+
+test("complex search ranks exact artist match first and artist/album operations resolve full details", () => {
+    const sandbox = vm.createContext({
+        wrHost: {
+            crypto: { md5: text => createHash("md5").update(String(text)).digest("hex") },
+            http(req) {
+                const path = new URL(req.url).pathname;
+                if (path === "/api/search/get") {
+                    const form = new URLSearchParams(req.body);
+                    const type = Number(form.get("type"));
+                    if (type === 100) {
+                        return { status: 200, body: JSON.stringify({ code: 200, result: {
+                            artists: [{ id: 44266, name: "Taylor Swift", transNames: ["泰勒·斯威夫特"], albumSize: 40, musicSize: 300, picUrl: "http://p1.music.126.net/ts.jpg" }],
+                            artistCount: 1
+                        } }) };
+                    }
+                    if (type === 10) {
+                        return { status: 200, body: JSON.stringify({ code: 200, result: {
+                            albums: [{ id: 189, name: "1989", picUrl: "http://p1.music.126.net/1989.jpg", size: 13, publishTime: 1414368000000, artists: [{ name: "Taylor Swift" }] }],
+                            albumCount: 1
+                        } }) };
+                    }
+                    if (type === 1000) {
+                        return { status: 200, body: JSON.stringify({ code: 200, result: {
+                            playlists: [{ id: 777, name: "Taylor Swift 精选合集", coverImgUrl: "http://p1.music.126.net/tspl.jpg", trackCount: 50, creator: { nickname: "云音乐" } }],
+                            playlistCount: 1
+                        } }) };
+                    }
+                    return { status: 200, body: JSON.stringify({ code: 200, result: {
+                        songs: [{ id: 29482157, name: "Cruel Summer", artists: [{ name: "Taylor Swift" }] }],
+                        songCount: 1
+                    } }) };
+                }
+                if (path === "/eapi/v3/song/detail") {
+                    return { status: 200, body: JSON.stringify({ code: 200, songs: [
+                        { id: 29482157, name: "Cruel Summer", ar: [{ name: "Taylor Swift" }], al: { picUrl: "http://p2.music.126.net/cs.jpg" } }
+                    ] }) };
+                }
+                if (path === "/eapi/v1/artist/44266") {
+                    return { status: 200, body: JSON.stringify({ code: 200, artist: {
+                        id: 44266, name: "Taylor Swift", transNames: ["泰勒·斯威夫特"],
+                        picUrl: "http://p1.music.126.net/ts.jpg", briefDesc: "American singer-songwriter.",
+                        musicSize: 300, albumSize: 40, followed: false
+                    }, hotSongs: [
+                        { id: 29482157, name: "Cruel Summer", ar: [{ name: "Taylor Swift" }], al: { picUrl: "http://p2.music.126.net/cs.jpg" } }
+                    ] }) };
+                }
+                if (path === "/eapi/artist/albums/44266") {
+                    return { status: 200, body: JSON.stringify({ code: 200, hotAlbums: [
+                        { id: 189, name: "1989", picUrl: "http://p1.music.126.net/1989.jpg", size: 13, publishTime: 1414368000000, artists: [{ name: "Taylor Swift" }] }
+                    ], more: true }) };
+                }
+                if (path === "/eapi/artist/follow/count/get") {
+                    return { status: 200, body: JSON.stringify({ code: 200, data: { fansCnt: 1234567, isFollow: true } }) };
+                }
+                if (path === "/eapi/artist/desc") {
+                    return { status: 200, body: JSON.stringify({ code: 200, briefDesc: "Extended bio", introduction: [
+                        { ti: "演艺经历", txt: "多次获得格莱美奖项。" }
+                    ] }) };
+                }
+                if (path === "/eapi/v1/album/189") {
+                    return { status: 200, body: JSON.stringify({ code: 200, album: {
+                        id: 189, name: "1989", picUrl: "http://p1.music.126.net/1989.jpg", publishTime: 1414368000000,
+                        artists: [{ name: "Taylor Swift" }]
+                    }, songs: [
+                        { id: 29482158, name: "Blank Space", ar: [{ name: "Taylor Swift" }], al: { picUrl: "http://p1.music.126.net/1989.jpg" } }
+                    ] }) };
+                }
+                throw new Error("Unexpected path: " + path);
+            },
+            httpAll(reqs) { return reqs.map(r => this.http(r)); }
+        }
+    });
+    source.runInContext(sandbox);
+
+    const search = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "catalog.search",
+        params: { query: "Taylor Swift", scope: "all", limit: 20, offset: 0 },
+        session: ticket
+    })));
+    assert.equal(search.type, "search");
+    assert.equal(search.items[0].type, "artist");
+    assert.equal(search.items[0].id, "44266");
+    assert.equal(search.items[0].name, "Taylor Swift");
+    assert.ok(search.items.some(i => i.type === "album" && i.id === "189"));
+    assert.ok(search.items.some(i => i.type === "playlist" && i.id === "777"));
+    assert.ok(search.items.some(i => i.type === "track" && i.id === "29482157"));
+
+    const artist = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "catalog.artist",
+        params: { artistId: "44266" },
+        session: ticket
+    })));
+    assert.equal(artist.type, "artist");
+    assert.equal(artist.name, "Taylor Swift");
+    assert.equal(artist.fansCount, 1234567);
+    assert.equal(artist.followed, true);
+    assert.equal(artist.bio, "Extended bio");
+    assert.equal(artist.introductions[0].title, "演艺经历");
+    assert.equal(artist.hotSongs[0].id, "29482157");
+    assert.equal(artist.albums[0].id, "189");
+    assert.equal(artist.hasMoreAlbums, true);
+
+    const album = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "catalog.album",
+        params: { albumId: "189" },
+        session: ticket
+    })));
+    assert.equal(album.type, "playlist");
+    assert.equal(album.title, "1989");
+    assert.equal(album.tracks[0].id, "29482158");
+
+    const followReq = run("catalog.artistFollow", { artistId: "44266", follow: true }, { session: ticket });
+    assert.equal(new URL(followReq.request.url).pathname, "/eapi/artist/sub");
+    const followDone = run("catalog.artistFollow", { artistId: "44266", follow: true }, {
+        session: ticket, continuation: followReq.continuation, body: { code: 200 }
+    });
+    assert.deepEqual(followDone, { type: "artistFollow", id: "44266", followed: true });
+});

@@ -206,6 +206,286 @@ function searchTracksAndMore(body, offset, limit) {
     return { tracks, more };
 }
 
+function normalizeSearchKey(value) {
+    return String(value ?? "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function compactSearchKey(value) {
+    return normalizeSearchKey(value).replace(/[\s·•・\-_/.,!?'"()（）【】[\]]+/g, "");
+}
+
+function artistSearchItemOf(artist) {
+    const aid = trackId(artist.id);
+    const rawAliases = [
+        artist.trans,
+        ...(Array.isArray(artist.alias) ? artist.alias : []),
+        ...(Array.isArray(artist.transNames) ? artist.transNames : [])
+    ];
+    const aliases = [...new Set(rawAliases.map(v => String(v || "").trim()).filter(Boolean))].slice(0, 4);
+    const counts = [];
+    if (Number(artist.albumSize) > 0) counts.push(`${Math.trunc(Number(artist.albumSize))} 专辑`);
+    if (Number(artist.musicSize) > 0) counts.push(`${Math.trunc(Number(artist.musicSize))} 歌曲`);
+    const detail = aliases[0]
+        ? (counts.length ? `${aliases[0]} · ${counts.join(" · ")}` : aliases[0])
+        : counts.join(" · ");
+    const artwork = artworkUrl(artist.picUrl ?? artist.img1v1Url);
+    return {
+        type: "artist",
+        id: aid,
+        name: String(artist.name || "未知歌手").slice(0, 80),
+        title: String(artist.name || "未知歌手").slice(0, 80),
+        ...(detail ? { subtitle: detail.slice(0, 120) } : {}),
+        ...(artwork ? { artwork } : {}),
+        ...(artist.followed || Number(artist.accountId) > 0 ? { verified: true } : {}),
+        _aliases: aliases
+    };
+}
+
+function albumSearchItemOf(album) {
+    const aid = trackId(album.id);
+    const artists = (album.artists ?? (album.artist ? [album.artist] : []))
+        .map(a => a?.name)
+        .filter(Boolean);
+    const count = Math.max(0, Math.trunc(Number(album.size) || 0));
+    let year = "";
+    if (Number(album.publishTime) > 0) {
+        const y = new Date(Number(album.publishTime)).getUTCFullYear();
+        if (y >= 1900 && y <= 2100) year = String(y);
+    }
+    const parts = [artists.join(" / "), year, count > 0 ? `${count} 首` : ""].filter(Boolean);
+    const artwork = artworkUrl(album.picUrl ?? album.blurPicUrl);
+    return {
+        type: "album",
+        id: aid,
+        title: String(album.name || "未知专辑").slice(0, 80),
+        ...(parts.length ? { subtitle: parts.join(" · ").slice(0, 160) } : {}),
+        ...(artwork ? { artwork } : {}),
+        ...(count > 0 ? { trackCount: count } : {})
+    };
+}
+
+function playlistSearchItemOf(row) {
+    const pid = trackId(row.id);
+    const count = Math.max(0, Math.trunc(Number(row.trackCount) || 0));
+    const creator = String(row.creator?.nickname || "").trim();
+    const parts = [creator, count > 0 ? `${count} 首` : ""].filter(Boolean);
+    const artwork = artworkUrl(row.coverImgUrl ?? row.picUrl);
+    return {
+        type: "playlist",
+        id: pid,
+        title: String(row.name || "歌单").slice(0, 80),
+        ...(parts.length ? { subtitle: parts.join(" · ").slice(0, 160) } : {}),
+        ...(artwork ? { artwork } : {}),
+        ...(count > 0 ? { trackCount: count } : {})
+    };
+}
+
+function trackSearchItemOf(track) {
+    return {
+        type: "track",
+        id: track.id,
+        title: track.title,
+        ...(track.artist ? { subtitle: track.artist } : {}),
+        ...(track.artwork ? { artwork: track.artwork } : {}),
+        track
+    };
+}
+
+function searchRelevanceScore(item, query, rank) {
+    const qNorm = normalizeSearchKey(query);
+    const qCompact = compactSearchKey(query);
+    if (!qNorm) return -rank;
+    const tokens = qNorm.split(" ").filter(Boolean);
+    const exactTypeBoost = { artist: 60, track: 30, album: 25, playlist: 10 }[item.type] ?? 0;
+    const containTypeBoost = { artist: 20, track: 15, album: 10, playlist: 5 }[item.type] ?? 0;
+    const candidates = [item.title, item.name, ...(Array.isArray(item._aliases) ? item._aliases : [])]
+        .map(v => normalizeSearchKey(v))
+        .filter(Boolean);
+    const subNorm = normalizeSearchKey(item.subtitle);
+    const subCompact = compactSearchKey(item.subtitle);
+
+    let best = 0;
+    for (const c of candidates) {
+        const cCompact = compactSearchKey(c);
+        if (c === qNorm || (qCompact && cCompact === qCompact)) {
+            best = Math.max(best, 1000 + exactTypeBoost);
+        } else if (c.startsWith(qNorm) || (qCompact && cCompact.startsWith(qCompact))) {
+            best = Math.max(best, 820 + containTypeBoost);
+        } else if (c.includes(qNorm) || (qCompact && cCompact.includes(qCompact))) {
+            best = Math.max(best, 660 + containTypeBoost);
+        } else if (tokens.length > 1 && tokens.every(tok => c.includes(tok) || subNorm.includes(tok))) {
+            best = Math.max(best, 520 + containTypeBoost);
+        }
+    }
+    if (best === 0) {
+        if (subNorm === qNorm || (qCompact && subCompact === qCompact)) {
+            best = 440;
+        } else if (subNorm.includes(qNorm) || (qCompact && subCompact.includes(qCompact))) {
+            best = 320;
+        } else {
+            best = 120;
+        }
+    }
+    return best - rank * 2;
+}
+
+function rankSearchItems(entries, query) {
+    const ranked = entries.map((entry, idx) => ({
+        entry,
+        score: searchRelevanceScore(entry.item, query, entry.rank),
+        idx
+    }));
+    ranked.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+    return ranked.map(({ entry }) => {
+        const { _aliases, ...clean } = entry.item;
+        return clean;
+    });
+}
+
+function searchScopeOf(params) {
+    const scope = String(params.scope ?? "all").trim().toLowerCase();
+    return ["all", "songs", "tracks", "artists", "albums", "playlists"].includes(scope) ? scope : "all";
+}
+
+function resolveSongDetailsMap(ids, session) {
+    if (!ids.length || !globalThis.wrHost?.http) return new Map();
+    const res = globalThis.wrHost.http(
+        eapiCall("/api/v3/song/detail", { c: JSON.stringify(ids.map(id => ({ id: Number(id) }))) }, session).request
+    );
+    const body = safeJson(res);
+    return new Map((body?.code === 200 ? (body.songs ?? []) : []).map(song => [String(song.id), song]));
+}
+
+function fastHostSearch(query, scope, offset, limit, session) {
+    if (scope === "songs" || scope === "tracks") {
+        const body = safeJson(globalThis.wrHost.http(post("/api/search/get", { s: query, type: 1, limit, offset }, session).request));
+        if (!body || body.code !== 200) throw new Error("Search failed");
+        const rawSongs = (body.result?.songs ?? []).slice(0, limit);
+        const byId = resolveSongDetailsMap(rawSongs.map(s => trackId(s.id)), session);
+        const tracks = rawSongs.map(s => {
+            const detail = byId.get(String(s.id));
+            return trackOf(detail ?? s);
+        });
+        const items = rankSearchItems(tracks.map((t, rank) => ({ item: trackSearchItemOf(t), rank })), query);
+        const total = Number(body.result?.songCount);
+        const more = tracks.length === limit && offset < 990 && (!Number.isFinite(total) || offset + limit < total);
+        return { type: "search", items, tracks: items.map(i => i.track), hasMore: more };
+    }
+    if (scope === "artists") {
+        const body = safeJson(globalThis.wrHost.http(post("/api/search/get", { s: query, type: 100, limit, offset }, session).request));
+        if (!body || body.code !== 200) throw new Error("Search failed");
+        const raw = (body.result?.artists ?? []).slice(0, limit);
+        const ranked = rankSearchItems(raw.map((a, rank) => {
+            try { return { item: artistSearchItemOf(a), rank }; } catch (_) { return null; }
+        }).filter(Boolean), query);
+        const total = Number(body.result?.artistCount);
+        const more = raw.length === limit && offset < 990 && (!Number.isFinite(total) || offset + limit < total);
+        return { type: "search", items: ranked, tracks: [], hasMore: more };
+    }
+    if (scope === "albums") {
+        const body = safeJson(globalThis.wrHost.http(post("/api/search/get", { s: query, type: 10, limit, offset }, session).request));
+        if (!body || body.code !== 200) throw new Error("Search failed");
+        const raw = (body.result?.albums ?? []).slice(0, limit);
+        const ranked = rankSearchItems(raw.map((a, rank) => {
+            try { return { item: albumSearchItemOf(a), rank }; } catch (_) { return null; }
+        }).filter(Boolean), query);
+        const total = Number(body.result?.albumCount);
+        const more = raw.length === limit && offset < 990 && (!Number.isFinite(total) || offset + limit < total);
+        return { type: "search", items: ranked, tracks: [], hasMore: more };
+    }
+    if (scope === "playlists") {
+        const body = safeJson(globalThis.wrHost.http(post("/api/search/get", { s: query, type: 1000, limit, offset }, session).request));
+        if (!body || body.code !== 200) throw new Error("Search failed");
+        const raw = (body.result?.playlists ?? []).slice(0, limit);
+        const ranked = rankSearchItems(raw.map((p, rank) => {
+            try { return { item: playlistSearchItemOf(p), rank }; } catch (_) { return null; }
+        }).filter(Boolean), query);
+        const total = Number(body.result?.playlistCount);
+        const more = raw.length === limit && offset < 990 && (!Number.isFinite(total) || offset + limit < total);
+        return { type: "search", items: ranked, tracks: [], hasMore: more };
+    }
+
+    // Complex ("all") search: fetch songs, artists, albums, playlists in parallel on first page.
+    if (offset > 0) {
+        return fastHostSearch(query, "songs", offset, limit, session);
+    }
+    const reqs = [
+        post("/api/search/get", { s: query, type: 100, limit: 6, offset: 0 }, session).request,
+        post("/api/search/get", { s: query, type: 10, limit: 6, offset: 0 }, session).request,
+        post("/api/search/get", { s: query, type: 1000, limit: 5, offset: 0 }, session).request,
+        post("/api/search/get", { s: query, type: 1, limit, offset: 0 }, session).request
+    ];
+    const [artistRes, albumRes, playlistRes, songRes] = hostHttpAll(reqs).map(safeJson);
+    const entries = [];
+    for (const [rank, a] of (artistRes?.code === 200 ? (artistRes.result?.artists ?? []) : []).slice(0, 6).entries()) {
+        try { entries.push({ item: artistSearchItemOf(a), rank }); } catch (_) {}
+    }
+    for (const [rank, a] of (albumRes?.code === 200 ? (albumRes.result?.albums ?? []) : []).slice(0, 6).entries()) {
+        try { entries.push({ item: albumSearchItemOf(a), rank }); } catch (_) {}
+    }
+    for (const [rank, p] of (playlistRes?.code === 200 ? (playlistRes.result?.playlists ?? []) : []).slice(0, 5).entries()) {
+        try { entries.push({ item: playlistSearchItemOf(p), rank }); } catch (_) {}
+    }
+    const rawSongs = (songRes?.code === 200 ? (songRes.result?.songs ?? []) : []).slice(0, limit);
+    const songDetails = rawSongs.length ? resolveSongDetailsMap(rawSongs.map(s => trackId(s.id)), session) : new Map();
+    for (const [rank, s] of rawSongs.entries()) {
+        try {
+            const track = trackOf(songDetails.get(String(s.id)) ?? s);
+            entries.push({ item: trackSearchItemOf(track), rank });
+        } catch (_) {}
+    }
+    if (!entries.length && (!songRes || songRes.code !== 200) && (!artistRes || artistRes.code !== 200)) {
+        throw new Error("Search failed");
+    }
+    const items = rankSearchItems(entries, query);
+    const tracks = items.filter(i => i.type === "track" && i.track).map(i => i.track);
+    const totalSongs = Number(songRes?.result?.songCount);
+    const hasMore = rawSongs.length === limit && (!Number.isFinite(totalSongs) || limit < totalSongs);
+    return { type: "search", items, tracks, hasMore };
+}
+
+function buildArtistDetail(aid, artistBody, albumsBody, followBody, descBody, session) {
+    const art = artistBody?.artist ?? {};
+    const hotSongs = [];
+    for (const song of (artistBody?.hotSongs ?? []).slice(0, 50)) {
+        try { hotSongs.push(trackOf(song)); } catch (_) {}
+    }
+    const albums = [];
+    for (const row of (albumsBody?.hotAlbums ?? [])) {
+        try { albums.push(albumSearchItemOf(row)); } catch (_) {}
+    }
+    const aliases = [...new Set([
+        ...(Array.isArray(art.transNames) ? art.transNames : []),
+        ...(Array.isArray(art.alias) ? art.alias : [])
+    ].map(v => String(v || "").trim()).filter(Boolean))].slice(0, 4);
+    const rawIntros = Array.isArray(descBody?.introduction) ? descBody.introduction : [];
+    const introductions = rawIntros.slice(0, 12).map(sec => ({
+        title: String(sec?.ti || "").trim().slice(0, 80),
+        text: String(sec?.txt || "").trim().slice(0, 4000)
+    })).filter(sec => sec.title || sec.text);
+    const bio = String(descBody?.briefDesc || art.briefDesc || "").trim().slice(0, 4000);
+    const fansCount = Math.max(0, Math.trunc(Number(followBody?.data?.fansCnt ?? art.fansCount ?? 0) || 0));
+    const followed = Boolean(followBody?.data?.isFollow ?? art.followed);
+    return {
+        type: "artist",
+        id: aid,
+        name: String(art.name || "未知歌手").slice(0, 80),
+        aliases,
+        ...(artworkUrl(art.picUrl ?? art.img1v1Url ?? art.cover)
+            ? { avatar: artworkUrl(art.picUrl ?? art.img1v1Url ?? art.cover) } : {}),
+        bio,
+        introductions,
+        fansCount,
+        songCount: Math.max(0, Math.trunc(Number(art.musicSize ?? hotSongs.length) || 0)),
+        albumCount: Math.max(0, Math.trunc(Number(art.albumSize ?? albums.length) || 0)),
+        followed,
+        canFollow: Boolean(session),
+        hotSongs,
+        albums,
+        hasMoreAlbums: Boolean(albumsBody?.more)
+    };
+}
+
 function searchPage(body, query, offset) {
     const { tracks, more } = searchTracksAndMore(body, offset, pageSize);
     const blocks = tracks.map(({ title, artist }, index) => ({
@@ -1204,18 +1484,24 @@ function dispatchOperation({ operation, params, session, response, continuation 
             return { type: "session", value: null, page: home(null) };
         case "catalog.search": {
             const query = String(params.query ?? "").trim().slice(0, 80);
-            const hostSearch = params.limit != null || params.format === "search";
+            const hasScope = params.scope != null;
+            const hostSearch = params.limit != null || params.format === "search" || hasScope;
             if (!query) {
                 return hostSearch
-                    ? { type: "search", tracks: [], hasMore: false }
+                    ? { type: "search", items: [], tracks: [], hasMore: false }
                     : page("results", "搜索", [{ type: "text", text: "请输入歌曲或歌手名。" }]);
             }
             const offset = Number(params.offset ?? 0);
             if (!Number.isInteger(offset) || offset < 0 || offset > 990) throw new Error("Invalid page");
+            const scope = searchScopeOf(params);
             const limit = hostSearch
                 ? Math.min(20, Math.max(1, Math.trunc(Number(params.limit) || pageSize)))
                 : pageSize;
-            if (!response) return post("/api/search/get", { s: query, type: 1, limit, offset }, session);
+            if (hostSearch && globalThis.wrHost?.http) {
+                return fastHostSearch(query, scope, offset, limit, session);
+            }
+            const searchType = { songs: 1, tracks: 1, albums: 10, artists: 100, playlists: 1000 }[scope] ?? 1;
+            if (!response) return post("/api/search/get", { s: query, type: searchType, limit, offset }, session);
             const body = json(response);
             if (continuation?.step === "searchDetails") {
                 if (body.code !== 200) throw new Error("Song details unavailable");
@@ -1226,15 +1512,42 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 const merged = { code: 200, result: { songs, songCount: continuation.songCount } };
                 if (hostSearch) {
                     const { tracks, more } = searchTracksAndMore(merged, offset, limit);
-                    return { type: "search", tracks, hasMore: more };
+                    const items = rankSearchItems(tracks.map((t, rank) => ({ item: trackSearchItemOf(t), rank })), query);
+                    return { type: "search", items, tracks: items.map(i => i.track), hasMore: more };
                 }
                 return searchPage(merged, query, offset);
             }
             if (body.code !== 200) throw new Error("Search failed");
+            if (hostSearch && searchType !== 1) {
+                if (searchType === 100) {
+                    const raw = (body.result?.artists ?? []).slice(0, limit);
+                    const items = rankSearchItems(raw.map((a, rank) => {
+                        try { return { item: artistSearchItemOf(a), rank }; } catch (_) { return null; }
+                    }).filter(Boolean), query);
+                    const total = Number(body.result?.artistCount);
+                    return { type: "search", items, tracks: [], hasMore: raw.length === limit && (!Number.isFinite(total) || offset + limit < total) };
+                }
+                if (searchType === 10) {
+                    const raw = (body.result?.albums ?? []).slice(0, limit);
+                    const items = rankSearchItems(raw.map((a, rank) => {
+                        try { return { item: albumSearchItemOf(a), rank }; } catch (_) { return null; }
+                    }).filter(Boolean), query);
+                    const total = Number(body.result?.albumCount);
+                    return { type: "search", items, tracks: [], hasMore: raw.length === limit && (!Number.isFinite(total) || offset + limit < total) };
+                }
+                if (searchType === 1000) {
+                    const raw = (body.result?.playlists ?? []).slice(0, limit);
+                    const items = rankSearchItems(raw.map((p, rank) => {
+                        try { return { item: playlistSearchItemOf(p), rank }; } catch (_) { return null; }
+                    }).filter(Boolean), query);
+                    const total = Number(body.result?.playlistCount);
+                    return { type: "search", items, tracks: [], hasMore: raw.length === limit && (!Number.isFinite(total) || offset + limit < total) };
+                }
+            }
             const songs = (body.result?.songs ?? []).slice(0, limit);
             if (!songs.length) {
                 return hostSearch
-                    ? { type: "search", tracks: [], hasMore: false }
+                    ? { type: "search", items: [], tracks: [], hasMore: false }
                     : searchPage(body, query, offset);
             }
             const ids = songs.map(song => trackId(song.id));
@@ -1246,6 +1559,82 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 ids,
                 names: songs.map(song => String(song.name || "").slice(0, 40))
             });
+        }
+        case "catalog.album": {
+            const aid = trackId(params.albumId ?? params.id);
+            if (!response) return eapiCall("/api/v1/album/" + aid, {}, session, { step: "albumDetail", aid });
+            const body = json(response);
+            const album = body.album;
+            if (body.code !== 200 || !album) throw new Error("Album unavailable");
+            const tracks = [];
+            for (const song of (body.songs ?? [])) {
+                try { tracks.push(trackOf(song)); } catch (_) {}
+            }
+            const artists = (album.artists ?? (album.artist ? [album.artist] : []))
+                .map(a => a?.name)
+                .filter(Boolean)
+                .join(" / ");
+            const artwork = artworkUrl(album.picUrl ?? album.blurPicUrl);
+            const year = Number(album.publishTime) > 0
+                ? String(new Date(Number(album.publishTime)).getUTCFullYear()) : "";
+            const subtitle = [artists, year].filter(Boolean).join(" · ").slice(0, 160);
+            return {
+                type: "playlist",
+                id: "album-" + aid,
+                title: String(album.name || "未知专辑").slice(0, 80),
+                ...(subtitle ? { subtitle } : {}),
+                ...(artwork ? { artwork } : {}),
+                trackCount: tracks.length,
+                tracks,
+                hasMore: false
+            };
+        }
+        case "catalog.artist": {
+            const aid = trackId(params.artistId ?? params.id);
+            const tab = String(params.tab ?? "overview").toLowerCase();
+            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
+            const albumLimit = 20;
+            if (tab === "albums") {
+                if (!response) {
+                    return eapiCall("/api/artist/albums/" + aid, { limit: albumLimit, offset, total: true },
+                        session, { step: "artistAlbums" });
+                }
+                const body = json(response);
+                if (body.code !== 200) throw new Error("Artist albums unavailable");
+                const albums = [];
+                for (const row of (body.hotAlbums ?? [])) {
+                    try { albums.push(albumSearchItemOf(row)); } catch (_) {}
+                }
+                return { type: "artistAlbums", albums, hasMore: Boolean(body.more) };
+            }
+            if (!response && globalThis.wrHost?.http) {
+                const [artistRes, albumsRes, followRes, descRes] = hostHttpAll([
+                    eapiCall("/api/v1/artist/" + aid, {}, session).request,
+                    eapiCall("/api/artist/albums/" + aid, { limit: albumLimit, offset: 0, total: true }, session).request,
+                    eapiCall("/api/artist/follow/count/get", { id: aid }, session).request,
+                    eapiCall("/api/artist/desc", { id: aid }, session).request
+                ]).map(safeJson);
+                if (!artistRes || artistRes.code !== 200 || !artistRes.artist) throw new Error("Artist unavailable");
+                return buildArtistDetail(aid, artistRes, albumsRes, followRes, descRes, session);
+            }
+            if (!response) return eapiCall("/api/v1/artist/" + aid, {}, session, { step: "artistHead", aid });
+            const body = json(response);
+            if (body.code !== 200 || !body.artist) throw new Error("Artist unavailable");
+            return buildArtistDetail(aid, body, null, null, null, session);
+        }
+        case "catalog.artistFollow": {
+            if (!session) throw new Error("Sign-in required");
+            const aid = trackId(params.artistId ?? params.id);
+            const follow = params.follow !== false;
+            if (!response) {
+                return accountRequest(follow ? "/api/artist/sub" : "/api/artist/unsub", {
+                    artistId: aid,
+                    artistIds: JSON.stringify([Number(aid)])
+                }, session, { step: "artistFollow", aid, follow });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Artist follow failed");
+            return { type: "artistFollow", id: aid, followed: follow };
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
