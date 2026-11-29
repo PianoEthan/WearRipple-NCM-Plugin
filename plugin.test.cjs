@@ -868,3 +868,66 @@ test("complex search ranks exact artist match first and artist/album operations 
     });
     assert.deepEqual(followDone, { type: "artistFollow", id: "44266", followed: true });
 });
+
+test("song comments fetch, reply preview, send, and like operations work", () => {
+    const fetchReq = run("catalog.comments", { trackId: "29482157", offset: 0, limit: 20 }, { session: ticket });
+    assert.equal(new URL(fetchReq.request.url).pathname, "/eapi/v1/resource/comments/R_SO_4_29482157");
+    const list = run("catalog.comments", { trackId: "29482157", offset: 0, limit: 20 }, {
+        session: ticket,
+        continuation: fetchReq.continuation,
+        body: {
+            code: 200,
+            total: 42,
+            more: true,
+            hotComments: [{
+                commentId: 9001,
+                content: "神曲",
+                timeStr: "2023-08-01",
+                likedCount: 1500,
+                liked: true,
+                ipLocation: { location: "北京" },
+                user: { userId: 11, nickname: "乐迷A", avatarUrl: "http://p1.music.126.net/u1.jpg", vipType: 11 }
+            }],
+            comments: [{
+                commentId: 9002,
+                content: "确实好听",
+                timeStr: "昨天 12:00",
+                likedCount: 3,
+                liked: false,
+                beReplied: [{ commentId: 9001, content: "神曲", user: { nickname: "乐迷A" } }],
+                user: { userId: 12, nickname: "乐迷B", vipType: 0 }
+            }]
+        }
+    });
+    assert.equal(list.type, "comments");
+    assert.equal(list.total, 42);
+    assert.equal(list.hot[0].id, "9001");
+    assert.equal(list.hot[0].location, "北京");
+    assert.equal(list.hot[0].user.vip, true);
+    assert.equal(list.comments[0].replyTo.name, "乐迷A");
+    assert.equal(list.hasMore, true);
+    assert.equal(list.canComment, true);
+
+    assert.throws(() => run("catalog.commentSend", { trackId: "29482157", content: "hi" }), /Sign-in required/);
+    const addReq = run("catalog.commentSend", { trackId: "29482157", content: "好听" }, { session: ticket });
+    assert.equal(new URL(addReq.request.url).pathname, "/eapi/resource/comments/add");
+    assert.equal(payload(addReq.request).threadId, "R_SO_4_29482157");
+    const addRes = run("catalog.commentSend", { trackId: "29482157", content: "好听" }, {
+        session: ticket,
+        continuation: addReq.continuation,
+        body: { code: 200, comment: { commentId: 9003, content: "好听", user: { userId: 99, nickname: "我" } } }
+    });
+    assert.equal(addRes.type, "commentSent");
+    assert.equal(addRes.comment.id, "9003");
+
+    const replyReq = run("catalog.commentSend", { trackId: "29482157", commentId: "9001", content: "赞同" }, { session: ticket });
+    assert.equal(new URL(replyReq.request.url).pathname, "/eapi/resource/comments/reply");
+    assert.equal(payload(replyReq.request).commentId, "9001");
+
+    const likeReq = run("catalog.commentLike", { trackId: "29482157", commentId: "9001", like: true }, { session: ticket });
+    assert.equal(new URL(likeReq.request.url).pathname, "/eapi/v1/comment/like");
+    const likeRes = run("catalog.commentLike", { trackId: "29482157", commentId: "9001", like: true }, {
+        session: ticket, continuation: likeReq.continuation, body: { code: 200 }
+    });
+    assert.deepEqual(likeRes, { type: "commentLiked", id: "9001", liked: true });
+});

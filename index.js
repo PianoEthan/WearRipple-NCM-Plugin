@@ -486,6 +486,47 @@ function buildArtistDetail(aid, artistBody, albumsBody, followBody, descBody, se
     };
 }
 
+function formatCommentTime(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = v => String(v).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+function commentItemOf(row) {
+    const cid = String(row?.commentId ?? "");
+    if (!/^[1-9][0-9]{0,18}$/.test(cid)) return null;
+    const user = row.user ?? {};
+    const uid = user.userId ? String(user.userId) : null;
+    const avatar = artworkUrl(user.avatarUrl, 128);
+    const replied = Array.isArray(row.beReplied) ? row.beReplied[0] : null;
+    const timeText = String(row.timeStr || formatCommentTime(row.time) || "").trim().slice(0, 40);
+    const location = String(row.ipLocation?.location || "").trim().slice(0, 40);
+    return {
+        id: cid,
+        content: String(row.content || "").trim().slice(0, 2000),
+        timeText,
+        timeMs: Math.max(0, Math.trunc(Number(row.time) || 0)),
+        likeCount: Math.max(0, Math.trunc(Number(row.likedCount) || 0)),
+        liked: Boolean(row.liked),
+        user: {
+            ...(uid ? { id: uid } : {}),
+            name: String(user.nickname || "网易云用户").slice(0, 80),
+            ...(avatar ? { avatar } : {}),
+            vip: Number(user.vipType) > 0
+        },
+        ...(location ? { location } : {}),
+        ...(replied?.content ? {
+            replyTo: {
+                name: String(replied.user?.nickname || "网易云用户").slice(0, 80),
+                content: String(replied.content || "").trim().slice(0, 500)
+            }
+        } : {})
+    };
+}
+
 function searchPage(body, query, offset) {
     const { tracks, more } = searchTracksAndMore(body, offset, pageSize);
     const blocks = tracks.map(({ title, artist }, index) => ({
@@ -1635,6 +1676,85 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const body = json(response);
             if (body.code !== 200) throw new Error("Artist follow failed");
             return { type: "artistFollow", id: aid, followed: follow };
+        }
+        case "catalog.comments": {
+            const id = trackId(params.trackId ?? params.id);
+            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
+            const limit = Math.min(30, Math.max(1, Math.trunc(Number(params.limit ?? 20) || 20)));
+            const beforeTime = Math.max(0, Math.trunc(Number(params.beforeTime ?? 0) || 0));
+            if (!response) {
+                return eapiCall("/api/v1/resource/comments/R_SO_4_" + id, {
+                    rid: "R_SO_4_" + id,
+                    limit,
+                    offset,
+                    beforeTime
+                }, session, { step: "comments", id, offset, limit });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Comments unavailable");
+            const hot = offset === 0
+                ? (body.hotComments ?? []).map(commentItemOf).filter(Boolean)
+                : [];
+            const comments = (body.comments ?? []).map(commentItemOf).filter(Boolean);
+            const total = Math.max(comments.length, Math.trunc(Number(body.total) || 0));
+            const hasMore = Boolean(body.more) || (comments.length > 0 && offset + comments.length < total);
+            return {
+                type: "comments",
+                trackId: id,
+                total,
+                hot,
+                comments,
+                hasMore,
+                canComment: Boolean(session)
+            };
+        }
+        case "catalog.commentSend": {
+            if (!session) throw new Error("Sign-in required");
+            const id = trackId(params.trackId ?? params.id);
+            const content = String(params.content ?? "").trim().slice(0, 500);
+            if (!content) throw new Error("Comment content required");
+            const commentId = params.commentId ? String(params.commentId).trim() : "";
+            if (commentId && !/^[1-9][0-9]{0,18}$/.test(commentId)) throw new Error("Invalid comment ID");
+            if (!response) {
+                return commentId
+                    ? accountRequest("/api/resource/comments/reply", {
+                        threadId: "R_SO_4_" + id,
+                        commentId,
+                        content
+                    }, session, { step: "commentSend", id, content, commentId })
+                    : accountRequest("/api/resource/comments/add", {
+                        threadId: "R_SO_4_" + id,
+                        content
+                    }, session, { step: "commentSend", id, content });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Failed to send comment");
+            const comment = (body.comment ? commentItemOf(body.comment) : null) ?? {
+                id: String(Date.now()),
+                content,
+                timeText: "刚刚",
+                timeMs: Date.now(),
+                likeCount: 0,
+                liked: false,
+                user: { name: "我", vip: false }
+            };
+            return { type: "commentSent", comment };
+        }
+        case "catalog.commentLike": {
+            if (!session) throw new Error("Sign-in required");
+            const id = trackId(params.trackId ?? params.id);
+            const cid = String(params.commentId ?? "").trim();
+            if (!/^[1-9][0-9]{0,18}$/.test(cid)) throw new Error("Invalid comment ID");
+            const like = params.like !== false;
+            if (!response) {
+                return accountRequest(like ? "/api/v1/comment/like" : "/api/v1/comment/unlike", {
+                    threadId: "R_SO_4_" + id,
+                    commentId: cid
+                }, session, { step: "commentLike", cid, like });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Comment like failed");
+            return { type: "commentLiked", id: cid, liked: like };
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
