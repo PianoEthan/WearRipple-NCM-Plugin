@@ -30,6 +30,7 @@
     "catalog.commentSend",
     "catalog.commentLike",
     "media.resolve",
+    "media.reportPlay",
     "media.download",
     "player.menu",
     "player.quality",

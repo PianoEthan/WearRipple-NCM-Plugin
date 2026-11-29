@@ -777,6 +777,40 @@ function cacheUserId(session, userId) {
     if (key && userId) cache.set(key, String(userId), 30 * 60 * 1000);
 }
 
+function recentHistoryKey(session) {
+    const base = userCacheKey(session);
+    return base ? "recent:" + base : null;
+}
+
+function cachedRecentTracks(session) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? recentHistoryKey(session) : null;
+    if (!key) return [];
+    const list = cache.get(key);
+    return Array.isArray(list) ? list : [];
+}
+
+function recordLocalRecentTrack(session, entry) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? recentHistoryKey(session) : null;
+    if (!key || !entry?.id) return;
+    const current = cachedRecentTracks(session).filter(item => item && item.id !== entry.id);
+    current.unshift(entry);
+    cache.set(key, current.slice(0, 30), 6 * 60 * 60 * 1000);
+}
+
+function mergeRecentWithHistory(localTracks, remoteTracks) {
+    if (!localTracks.length) return remoteTracks;
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...localTracks, ...remoteTracks]) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+    }
+    return merged;
+}
+
 function dailyCacheKey(session) {
     const u = userCacheKey(session);
     return u ? "daily:" + u : null;
@@ -1311,12 +1345,21 @@ function fastHomeFeed(session) {
 
     const recentBody = safeJson(r1[2]);
     const recentRows = recentBody?.code === 200 ? (recentBody.data?.list ?? recentBody.list ?? []) : [];
-    let historyArtwork;
-    for (const row of recentRows) {
-        const art = artworkOf(row?.data ?? row?.song ?? row);
-        if (art) { historyArtwork = art; break; }
+    const localRecent = cachedRecentTracks(session);
+    let historyArtwork = localRecent.find(t => t?.artwork)?.artwork;
+    if (!historyArtwork) {
+        for (const row of recentRows) {
+            const art = artworkOf(row?.data ?? row?.song ?? row);
+            if (art) { historyArtwork = art; break; }
+        }
     }
-    const historyCount = Math.max(recentRows.length, Math.trunc(Number(recentBody?.data?.total) || 0));
+    const remoteIds = new Set();
+    for (const row of recentRows) {
+        const rawSong = row?.data ?? row?.song ?? row;
+        if (rawSong?.id) remoteIds.add(String(rawSong.id));
+    }
+    const extraLocalCount = localRecent.filter(t => t?.id && !remoteIds.has(String(t.id))).length;
+    const historyCount = Math.max(recentRows.length, Math.trunc(Number(recentBody?.data?.total) || 0)) + extraLocalCount;
 
     let resolvedUid = uid;
     let likedCard = null;
@@ -1547,16 +1590,20 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 const body = json(response);
                 if (body.code !== 200) throw new Error("Recent songs unavailable");
                 const rows = body.data?.list ?? body.list ?? [];
-                const pageRows = rows.slice(offset, offset + pageLimit);
-                const tracks = [];
-                for (const row of pageRows) {
+                const allRemoteTracks = [];
+                for (const row of rows) {
                     try {
-                        tracks.push(trackOf(row?.data ?? row?.song ?? row));
+                        allRemoteTracks.push(trackOf(row?.data ?? row?.song ?? row));
                     } catch (_) {
                     }
                 }
-                const firstArtwork = tracks[0]?.artwork ?? (rows[0] ? artworkOf(rows[0]?.data ?? rows[0]?.song ?? rows[0]) : undefined);
-                const totalCount = Math.max(rows.length, Math.trunc(Number(body.data?.total) || 0));
+                const localRecent = cachedRecentTracks(session);
+                const mergedAll = mergeRecentWithHistory(localRecent, allRemoteTracks);
+                const tracks = mergedAll.slice(offset, offset + pageLimit);
+                const firstArtwork = mergedAll[0]?.artwork ?? (rows[0] ? artworkOf(rows[0]?.data ?? rows[0]?.song ?? rows[0]) : undefined);
+                const remoteIds = new Set(allRemoteTracks.map(t => t.id));
+                const extraLocalCount = localRecent.filter(t => t?.id && !remoteIds.has(t.id)).length;
+                const totalCount = Math.max(mergedAll.length, Math.trunc(Number(body.data?.total) || 0) + extraLocalCount);
                 return {
                     type: "playlist",
                     id: "history",
@@ -1565,7 +1612,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     artwork: firstArtwork,
                     trackCount: totalCount,
                     tracks,
-                    hasMore: offset + pageRows.length < rows.length
+                    hasMore: offset + tracks.length < mergedAll.length
                 };
             }
             const pid = trackId(rawPid);
@@ -1994,6 +2041,46 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 throw new Error("Track is unavailable for full playback");
             }
             return { type: "stream", url: item.url.replace(/^http:/, "https:") };
+        }
+        case "media.reportPlay": {
+            const id = trackId(params.trackId ?? params.id);
+            const title = String(params.title || "").trim().slice(0, 80);
+            const artist = String(params.artist || "").trim().slice(0, 160);
+            const artwork = artworkUrl(params.artwork);
+            if (!response && session && title) {
+                recordLocalRecentTrack(session, {
+                    id,
+                    title,
+                    artist,
+                    ...(artwork ? { artwork } : {})
+                });
+            }
+            if (!session) return { type: "reported", synced: false };
+            if (!response) {
+                const durationSec = Math.max(
+                    15,
+                    Math.min(7200, Math.round((Number(params.durationMs) || Number(params.playedMs) || 60000) / 1000))
+                );
+                return accountRequest("/api/feedback/weblog", {
+                    logs: JSON.stringify([{
+                        action: "play",
+                        json: {
+                            download: 0,
+                            end: "playend",
+                            id: Number(id),
+                            sourceId: "",
+                            time: durationSec,
+                            type: "song",
+                            wifi: 1,
+                            source: "list",
+                            mainsite: 1,
+                            content: ""
+                        }
+                    }])
+                }, session, { step: "reportPlay", id });
+            }
+            const body = safeJson(response);
+            return { type: "reported", id, synced: body?.code === 200 };
         }
         case "media.download": {
             if (!session) return { type: "unavailable" };

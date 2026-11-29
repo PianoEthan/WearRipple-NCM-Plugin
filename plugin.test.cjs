@@ -988,6 +988,23 @@ test("song comments fetch, reply preview, send, and like operations work", () =>
     assert.equal(floorRes.comments[0].id, "9010");
     assert.equal(floorRes.hasMore, true);
 
+    const reportReq = run("media.reportPlay", {
+        trackId: "29482157",
+        title: "Cruel Summer",
+        artist: "Taylor Swift",
+        durationMs: 178000,
+        playedMs: 12000
+    }, { session: ticket });
+    assert.equal(new URL(reportReq.request.url).pathname, "/eapi/feedback/weblog");
+    const logs = JSON.parse(payload(reportReq.request).logs);
+    assert.equal(logs[0].action, "play");
+    assert.equal(logs[0].json.id, 29482157);
+    assert.equal(logs[0].json.time, 178);
+    const reportDone = run("media.reportPlay", {
+        trackId: "29482157"
+    }, { session: ticket, continuation: reportReq.continuation, body: { code: 200 } });
+    assert.deepEqual(reportDone, { type: "reported", id: "29482157", synced: true });
+
     assert.throws(() => run("catalog.commentSend", { trackId: "29482157", content: "hi" }), /Sign-in required/);
     const addReq = run("catalog.commentSend", { trackId: "29482157", content: "好听" }, { session: ticket });
     assert.equal(new URL(addReq.request.url).pathname, "/eapi/resource/comments/add");
