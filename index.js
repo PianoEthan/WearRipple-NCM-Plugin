@@ -843,6 +843,42 @@ function cacheDailyInfo(session, artwork, count) {
     }, 30 * 60 * 1000);
 }
 
+function likedTrackCacheKey(session, id) {
+    const u = userCacheKey(session);
+    return u ? `liked:${u}:${id}` : null;
+}
+
+function cachedLikedTrack(session, id) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? likedTrackCacheKey(session, id) : null;
+    if (!key) return null;
+    const value = cache.get(key);
+    return typeof value === "boolean" ? value : null;
+}
+
+function cacheLikedTrack(session, id, liked) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? likedTrackCacheKey(session, id) : null;
+    if (key) cache.set(key, Boolean(liked), 60 * 1000);
+}
+
+function trackShareUrl(id) {
+    return origin + "/song?id=" + trackId(id);
+}
+
+function trackShareCopy(id, title, artist) {
+    const url = trackShareUrl(id);
+    const cleanTitle = String(title || "").trim().slice(0, 80);
+    const cleanArtist = String(artist || "").trim().slice(0, 160);
+    if (cleanTitle && cleanArtist) {
+        return `分享 ${cleanArtist} 的单曲《${cleanTitle}》 ${url} (来自@网易云音乐)`;
+    }
+    if (cleanTitle) {
+        return `分享单曲《${cleanTitle}》 ${url} (来自@网易云音乐)`;
+    }
+    return url;
+}
+
 function position(value) {
     const ms = Number(value);
     return Number.isFinite(ms) ? Math.min(86400000, Math.max(0, Math.trunc(ms))) : 0;
@@ -2080,6 +2116,62 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "catalog.play":
             return { type: "play", tracks: params.tracks, index: params.index };
+        case "catalog.trackLiked": {
+            const id = trackId(params.trackId ?? params.id ?? params.track?.id);
+            const shareUrl = trackShareUrl(id);
+            const shareText = trackShareCopy(
+                id,
+                params.title ?? params.track?.title,
+                params.artist ?? params.track?.artist
+            );
+            if (!session) {
+                return { type: "trackLiked", id, liked: false, canLike: false, shareUrl, shareText };
+            }
+            const cached = cachedLikedTrack(session, id);
+            if (!response) {
+                return accountRequest("/api/song/like/check", {
+                    trackIds: JSON.stringify([Number(id)])
+                }, session, { step: "trackLiked", id });
+            }
+            const body = safeJson(response);
+            if (!body || body.code !== 200 || !Array.isArray(body.ids)) {
+                if (body?.code === 301) {
+                    return { type: "trackLiked", id, liked: false, canLike: false, shareUrl, shareText };
+                }
+                throw new Error("Track like status unavailable");
+            }
+            const remoteLiked = body.ids.some(item => String(item) === id);
+            const liked = typeof cached === "boolean" ? cached : remoteLiked;
+            return { type: "trackLiked", id, liked, canLike: true, shareUrl, shareText };
+        }
+        case "catalog.trackLike": {
+            if (!session) throw new Error("Sign-in required");
+            const id = trackId(params.trackId ?? params.id);
+            const liked = params.liked !== false && params.like !== false;
+            if (!response) {
+                return accountRequest("/api/radio/like", {
+                    trackId: id,
+                    like: liked,
+                    alg: "itembased",
+                    time: "3"
+                }, session, { step: "trackLike", id, liked });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Track like failed");
+            cacheLikedTrack(session, id, liked);
+            return { type: "trackLiked", id, liked, canLike: true };
+        }
+        case "catalog.trackShare": {
+            const id = trackId(params.trackId ?? params.id ?? params.track?.id);
+            const title = params.title ?? params.track?.title ?? "";
+            const artist = params.artist ?? params.track?.artist ?? "";
+            return {
+                type: "trackShare",
+                id,
+                shareUrl: trackShareUrl(id),
+                shareText: trackShareCopy(id, title, artist)
+            };
+        }
         case "catalog.track": {
             const track = params.tracks?.[params.index];
             if (!track) throw new Error("Track missing");

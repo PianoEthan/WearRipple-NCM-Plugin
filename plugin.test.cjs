@@ -1054,3 +1054,77 @@ test("song comments fetch, reply preview, send, and like operations work", () =>
     });
     assert.deepEqual(likeRes, { type: "commentLiked", id: "9001", liked: true });
 });
+
+test("track like status, toggle like, and share link operations work", () => {
+    const signedOutCheck = run("catalog.trackLiked", {
+        trackId: "29482157",
+        title: "Cruel Summer",
+        artist: "Taylor Swift"
+    });
+    assert.deepEqual(signedOutCheck, {
+        type: "trackLiked",
+        id: "29482157",
+        liked: false,
+        canLike: false,
+        shareUrl: "https://music.163.com/song?id=29482157",
+        shareText: "分享 Taylor Swift 的单曲《Cruel Summer》 https://music.163.com/song?id=29482157 (来自@网易云音乐)"
+    });
+
+    const checkReq = run("catalog.trackLiked", {
+        trackId: "29482157",
+        title: "Cruel Summer",
+        artist: "Taylor Swift"
+    }, { session: ticket });
+    assert.equal(new URL(checkReq.request.url).pathname, "/eapi/song/like/check");
+    assert.equal(payload(checkReq.request).trackIds, "[29482157]");
+
+    const checkLiked = run("catalog.trackLiked", {
+        trackId: "29482157",
+        title: "Cruel Summer",
+        artist: "Taylor Swift"
+    }, {
+        session: ticket,
+        continuation: checkReq.continuation,
+        body: { code: 200, ids: [29482157] }
+    });
+    assert.equal(checkLiked.type, "trackLiked");
+    assert.equal(checkLiked.liked, true);
+    assert.equal(checkLiked.canLike, true);
+    assert.equal(checkLiked.shareUrl, "https://music.163.com/song?id=29482157");
+
+    assert.throws(() => run("catalog.trackLike", { trackId: "29482157", liked: true }), /Sign-in required/);
+    const likeSongReq = run("catalog.trackLike", { trackId: "29482157", liked: true }, { session: ticket });
+    assert.equal(new URL(likeSongReq.request.url).pathname, "/eapi/radio/like");
+    const likePayload = payload(likeSongReq.request);
+    assert.equal(likePayload.trackId, "29482157");
+    assert.equal(likePayload.like, true);
+    assert.equal(likePayload.alg, "itembased");
+    assert.equal(likePayload.time, "3");
+    const likeSongRes = run("catalog.trackLike", { trackId: "29482157", liked: true }, {
+        session: ticket,
+        continuation: likeSongReq.continuation,
+        body: { code: 200 }
+    });
+    assert.deepEqual(likeSongRes, { type: "trackLiked", id: "29482157", liked: true, canLike: true });
+
+    const unlikeSongReq = run("catalog.trackLike", { trackId: "29482157", liked: false }, { session: ticket });
+    assert.equal(payload(unlikeSongReq.request).like, false);
+    const unlikeSongRes = run("catalog.trackLike", { trackId: "29482157", liked: false }, {
+        session: ticket,
+        continuation: unlikeSongReq.continuation,
+        body: { code: 200 }
+    });
+    assert.deepEqual(unlikeSongRes, { type: "trackLiked", id: "29482157", liked: false, canLike: true });
+
+    const shareRes = run("catalog.trackShare", {
+        trackId: "29482157",
+        title: "Cruel Summer",
+        artist: "Taylor Swift"
+    });
+    assert.deepEqual(shareRes, {
+        type: "trackShare",
+        id: "29482157",
+        shareUrl: "https://music.163.com/song?id=29482157",
+        shareText: "分享 Taylor Swift 的单曲《Cruel Summer》 https://music.163.com/song?id=29482157 (来自@网易云音乐)"
+    });
+});
