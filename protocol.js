@@ -54,13 +54,14 @@ function sortedJson(value) {
         ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
-function eapi(path, values, context, continuation = {}) {
+function eapi(path, values, context, continuation = {}, extraHeader = null) {
     const { device, cookies } = context;
     const header = {
         osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
         deviceId: device.id, os: "pc", appver: "3.1.17.204416", versioncode: "140", mobilename: "",
         buildver: device.buildver, resolution: "1920x1080", __csrf: cookies.__csrf ?? "", channel: "netease",
-        requestId: Date.now() + "_" + String(Math.floor(Math.random() * 10000)).padStart(4, "0")
+        requestId: Date.now() + "_" + String(Math.floor(Math.random() * 10000)).padStart(4, "0"),
+        ...(extraHeader || {})
     };
     for (const key of ["MUSIC_U", "MUSIC_A", "NMTID"]) if (cookies[key]) header[key] = cookies[key];
     const json = sortedJson({ ...values, header, e_r: false });
@@ -91,6 +92,6 @@ function eapi(path, values, context, continuation = {}) {
     };
 }
 
-function accountRequest(path, values, session, continuation = {}) {
-    return eapi(path, values, credentials(session), continuation);
+function accountRequest(path, values, session, continuation = {}, extraHeader = null) {
+    return eapi(path, values, credentials(session), continuation, extraHeader);
 }

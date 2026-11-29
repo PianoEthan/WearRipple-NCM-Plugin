@@ -24,6 +24,7 @@
     "catalog.track",
     "catalog.play",
     "catalog.album",
+    "catalog.collectionSave",
     "catalog.artist",
     "catalog.artistFollow",
     "catalog.comments",

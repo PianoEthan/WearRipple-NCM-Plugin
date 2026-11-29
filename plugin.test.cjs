@@ -860,6 +860,9 @@ test("complex search ranks exact artist match first and artist/album operations 
                         { id: 29482158, name: "Blank Space", ar: [{ name: "Taylor Swift" }], al: { picUrl: "http://p1.music.126.net/1989.jpg" } }
                     ] }) };
                 }
+                if (path === "/eapi/album/detail/dynamic") {
+                    return { status: 200, body: JSON.stringify({ code: 200, isSub: true, commentCount: 88 }) };
+                }
                 throw new Error("Unexpected path: " + path);
             },
             httpAll(reqs) { return reqs.map(r => this.http(r)); }
@@ -910,7 +913,30 @@ test("complex search ranks exact artist match first and artist/album operations 
     })));
     assert.equal(album.type, "playlist");
     assert.equal(album.title, "1989");
+    assert.equal(album.saved, true);
+    assert.equal(album.canSave, true);
+    assert.equal(album.commentCount, 88);
+    assert.equal(album.resourceId, "189");
+    assert.equal(album.resourceKind, "album");
     assert.equal(album.tracks[0].id, "29482158");
+
+    const plSaveReq = run("catalog.collectionSave", { kind: "playlist", id: "1001", saved: true }, { session: ticket });
+    assert.equal(new URL(plSaveReq.request.url).pathname, "/eapi/playlist/subscribe");
+    assert.ok(plSaveReq.request.headers.Cookie.includes("X-antiCheatToken="));
+    assert.ok(payload(plSaveReq.request).checkToken);
+    const plSaveDone = run("catalog.collectionSave", { kind: "playlist", id: "1001", saved: true }, {
+        session: ticket, continuation: plSaveReq.continuation, body: { code: 200 }
+    });
+    assert.deepEqual(plSaveDone, { type: "collectionSave", kind: "playlist", id: "1001", saved: true });
+
+    const alSaveReq = run("catalog.collectionSave", { kind: "album", id: "album-189", saved: false }, { session: ticket });
+    assert.equal(new URL(alSaveReq.request.url).pathname, "/eapi/album/unsub");
+    assert.equal(payload(alSaveReq.request).id, "189");
+
+    const plCommentsReq = run("catalog.comments", { targetType: "playlist", targetId: "1001", offset: 0, limit: 20 }, { session: ticket });
+    assert.equal(new URL(plCommentsReq.request.url).pathname, "/eapi/v1/resource/comments/A_PL_0_1001");
+    const alCommentsReq = run("catalog.comments", { targetType: "album", targetId: "189", offset: 0, limit: 20 }, { session: ticket });
+    assert.equal(new URL(alCommentsReq.request.url).pathname, "/eapi/v1/resource/comments/R_AL_3_189");
 
     const followReq = run("catalog.artistFollow", { artistId: "44266", follow: true }, { session: ticket });
     assert.equal(new URL(followReq.request.url).pathname, "/eapi/artist/sub");

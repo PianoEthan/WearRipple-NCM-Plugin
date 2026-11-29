@@ -3,6 +3,7 @@
 const origin = "https://music.163.com";
 const cdn = /^https?:\/\/(?:[a-z0-9-]+\.)*126\.net\//;
 const pageSize = 10;
+const legacyCheckToken = "9ca17ae2e6ffcda170e2e6ee8af14fbabdb988f225b3868eb2c15a879b9a83d274a790ac8ff54a97b889d5d42af0feaec3b92af58cff99c470a7eafd88f75e839a9ea7c14e909da883e83fb692a3abdb6b92adee9e";
 const playbackQualities = [
     ["standard", "标准"], ["higher", "较高"], ["exhigh", "极高"],
     ["lossless", "无损"], ["hires", "Hi-Res"]
@@ -544,6 +545,14 @@ function formatCommentTime(ms) {
     if (Number.isNaN(d.getTime())) return "";
     const pad = v => String(v).padStart(2, "0");
     return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+function commentResourceOf(params) {
+    const kindRaw = String(params.targetType ?? params.contentType ?? params.kind ?? "track").trim().toLowerCase();
+    const kind = kindRaw === "playlist" ? "playlist" : kindRaw === "album" ? "album" : "track";
+    const id = trackId(params.targetId ?? params.contentId ?? params.playlistId ?? params.albumId ?? params.trackId ?? params.id);
+    const prefix = kind === "playlist" ? "A_PL_0_" : kind === "album" ? "R_AL_3_" : "R_SO_4_";
+    return { kind, id, threadId: prefix + id };
 }
 
 function commentItemOf(row) {
@@ -1577,6 +1586,9 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 title: "每日推荐",
                 subtitle: "根据你的音乐口味每日更新",
                 artwork: tracks[0]?.artwork,
+                saved: false,
+                canSave: false,
+                canComment: false,
                 tracks
             };
         }
@@ -1611,6 +1623,9 @@ function dispatchOperation({ operation, params, session, response, continuation 
                     subtitle: "最近播放",
                     artwork: firstArtwork,
                     trackCount: totalCount,
+                    saved: false,
+                    canSave: false,
+                    canComment: false,
                     tracks,
                     hasMore: offset + tracks.length < mergedAll.length
                 };
@@ -1634,10 +1649,16 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 return {
                     type: "playlist",
                     id: continuation.meta.id,
+                    resourceId: continuation.meta.id,
+                    resourceKind: "playlist",
                     title: continuation.meta.title,
                     ...(continuation.meta.subtitle ? { subtitle: continuation.meta.subtitle } : {}),
                     artwork: continuation.meta.artwork ?? tracks[0]?.artwork,
                     ...(continuation.meta.trackCount > 0 ? { trackCount: continuation.meta.trackCount } : {}),
+                    saved: Boolean(continuation.meta.saved),
+                    canSave: Boolean(continuation.meta.canSave),
+                    canComment: true,
+                    commentCount: Math.max(0, Number(continuation.meta.commentCount) || 0),
                     tracks,
                     hasMore: Boolean(continuation.hasMore)
                 };
@@ -1648,6 +1669,12 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const title = String(pl.name || "歌单").slice(0, 80);
             const subtitle = String(pl.creator?.nickname || pl.description || "").trim().slice(0, 120) || undefined;
             const artwork = artworkUrl(pl.coverImgUrl ?? pl.picUrl);
+            const uid = session ? cachedUserId(session) : null;
+            const creatorId = pl.creator?.userId ? String(pl.creator.userId) : (pl.userId ? String(pl.userId) : null);
+            const isOwn = Boolean((uid && creatorId === uid) || Number(pl.specialType) === 5);
+            const saved = Boolean(pl.subscribed);
+            const canSave = Boolean(session) && !isOwn;
+            const commentCount = Math.max(0, Math.trunc(Number(pl.commentCount) || 0));
             const allIds = (pl.trackIds ?? []).map(entry => {
                 try {
                     return trackId(entry?.id ?? entry);
@@ -1662,10 +1689,16 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 return {
                     type: "playlist",
                     id: pid,
+                    resourceId: pid,
+                    resourceKind: "playlist",
                     title,
                     ...(subtitle ? { subtitle } : {}),
                     artwork: artwork ?? directTracks[0]?.artwork,
                     ...(totalCount > 0 ? { trackCount: totalCount } : {}),
+                    saved,
+                    canSave,
+                    canComment: true,
+                    commentCount,
                     tracks: directTracks,
                     hasMore: allIds.length > directTracks.length
                 };
@@ -1675,10 +1708,16 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 return {
                     type: "playlist",
                     id: pid,
+                    resourceId: pid,
+                    resourceKind: "playlist",
                     title,
                     ...(subtitle ? { subtitle } : {}),
                     artwork,
                     ...(totalCount > 0 ? { trackCount: totalCount } : {}),
+                    saved,
+                    canSave,
+                    canComment: true,
+                    commentCount,
                     tracks: [],
                     hasMore: false
                 };
@@ -1687,7 +1726,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 step: "playlistTracks",
                 ids,
                 hasMore: offset + ids.length < allIds.length,
-                meta: { id: pid, title, subtitle, artwork, trackCount: totalCount }
+                meta: { id: pid, title, subtitle, artwork, trackCount: totalCount, saved, canSave, commentCount }
             });
         }
         case "account.login": {
@@ -1807,10 +1846,21 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "catalog.album": {
             const aid = trackId(params.albumId ?? params.id);
-            if (!response) return eapiCall("/api/v1/album/" + aid, {}, session, { step: "albumDetail", aid });
-            const body = json(response);
-            const album = body.album;
-            if (body.code !== 200 || !album) throw new Error("Album unavailable");
+            let body;
+            let dynamic = null;
+            if (!response && globalThis.wrHost?.http) {
+                const [albumRes, dynamicRes] = hostHttpAll([
+                    eapiCall("/api/v1/album/" + aid, {}, session).request,
+                    eapiCall("/api/album/detail/dynamic", { id: aid }, session).request
+                ]).map(safeJson);
+                body = albumRes;
+                dynamic = dynamicRes?.code === 200 ? dynamicRes : null;
+            } else {
+                if (!response) return eapiCall("/api/v1/album/" + aid, {}, session, { step: "albumDetail", aid });
+                body = json(response);
+            }
+            const album = body?.album;
+            if (!body || body.code !== 200 || !album) throw new Error("Album unavailable");
             const tracks = [];
             for (const song of (body.songs ?? [])) {
                 try { tracks.push(trackOf(song)); } catch (_) {}
@@ -1823,16 +1873,55 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const year = Number(album.publishTime) > 0
                 ? String(new Date(Number(album.publishTime)).getUTCFullYear()) : "";
             const subtitle = [artists, year].filter(Boolean).join(" · ").slice(0, 160);
+            const saved = Boolean(dynamic?.isSub ?? dynamic?.subscribed ?? album.info?.liked);
+            const commentCount = Math.max(
+                0,
+                Math.trunc(Number(dynamic?.commentCount ?? album.info?.commentCount) || 0)
+            );
             return {
                 type: "playlist",
                 id: "album-" + aid,
+                resourceId: aid,
+                resourceKind: "album",
                 title: String(album.name || "未知专辑").slice(0, 80),
                 ...(subtitle ? { subtitle } : {}),
                 ...(artwork ? { artwork } : {}),
                 trackCount: tracks.length,
+                saved,
+                canSave: Boolean(session),
+                canComment: true,
+                commentCount,
                 tracks,
                 hasMore: false
             };
+        }
+        case "catalog.collectionSave": {
+            if (!session) throw new Error("Sign-in required");
+            const kindRaw = String(params.kind ?? params.type ?? "playlist").trim().toLowerCase();
+            const kind = kindRaw === "album" ? "album" : "playlist";
+            const rawId = String(params.id ?? params.playlistId ?? params.albumId ?? "").trim().replace(/^album-/, "");
+            const targetId = trackId(rawId);
+            const saved = params.saved !== false;
+            if (!response) {
+                if (kind === "album") {
+                    return accountRequest(
+                        saved ? "/api/album/sub" : "/api/album/unsub",
+                        { id: targetId },
+                        session,
+                        { step: "collectionSave", kind, id: targetId, saved }
+                    );
+                }
+                return accountRequest(
+                    saved ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe",
+                    { id: targetId, checkToken: legacyCheckToken },
+                    session,
+                    { step: "collectionSave", kind, id: targetId, saved },
+                    { "X-antiCheatToken": legacyCheckToken }
+                );
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Collection save failed");
+            return { type: "collectionSave", kind, id: targetId, saved };
         }
         case "catalog.artist": {
             const aid = trackId(params.artistId ?? params.id);
@@ -1882,7 +1971,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
             return { type: "artistFollow", id: aid, followed: follow };
         }
         case "catalog.comments": {
-            const id = trackId(params.trackId ?? params.id);
+            const { kind, id, threadId } = commentResourceOf(params);
             const parentCommentId = params.parentCommentId ? String(params.parentCommentId).trim() : "";
             if (parentCommentId && !/^[1-9][0-9]{0,18}$/.test(parentCommentId)) throw new Error("Invalid comment ID");
             const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
@@ -1892,10 +1981,10 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 if (!response) {
                     return eapiCall("/api/resource/comment/floor/get", {
                         parentCommentId,
-                        threadId: "R_SO_4_" + id,
+                        threadId,
                         limit,
                         time: beforeTime > 0 ? beforeTime : -1
-                    }, session, { step: "commentFloor", id, parentCommentId, limit });
+                    }, session, { step: "commentFloor", kind, id, threadId, parentCommentId, limit });
                 }
                 const body = json(response);
                 if (body.code !== 200) throw new Error("Comment replies unavailable");
@@ -1906,6 +1995,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 return {
                     type: "comments",
                     trackId: id,
+                    targetType: kind,
                     total,
                     hot: [],
                     comments,
@@ -1914,12 +2004,12 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 };
             }
             if (!response) {
-                return eapiCall("/api/v1/resource/comments/R_SO_4_" + id, {
-                    rid: "R_SO_4_" + id,
+                return eapiCall("/api/v1/resource/comments/" + threadId, {
+                    rid: threadId,
                     limit,
                     offset,
                     beforeTime
-                }, session, { step: "comments", id, offset, limit });
+                }, session, { step: "comments", kind, id, threadId, offset, limit });
             }
             const body = json(response);
             if (body.code !== 200) throw new Error("Comments unavailable");
@@ -1932,6 +2022,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
             return {
                 type: "comments",
                 trackId: id,
+                targetType: kind,
                 total,
                 hot,
                 comments,
@@ -1941,7 +2032,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "catalog.commentSend": {
             if (!session) throw new Error("Sign-in required");
-            const id = trackId(params.trackId ?? params.id);
+            const { kind, id, threadId } = commentResourceOf(params);
             const content = String(params.content ?? "").trim().slice(0, 500);
             if (!content) throw new Error("Comment content required");
             const commentId = params.commentId ? String(params.commentId).trim() : "";
@@ -1949,14 +2040,14 @@ function dispatchOperation({ operation, params, session, response, continuation 
             if (!response) {
                 return commentId
                     ? accountRequest("/api/resource/comments/reply", {
-                        threadId: "R_SO_4_" + id,
+                        threadId,
                         commentId,
                         content
-                    }, session, { step: "commentSend", id, content, commentId })
+                    }, session, { step: "commentSend", kind, id, threadId, content, commentId })
                     : accountRequest("/api/resource/comments/add", {
-                        threadId: "R_SO_4_" + id,
+                        threadId,
                         content
-                    }, session, { step: "commentSend", id, content });
+                    }, session, { step: "commentSend", kind, id, threadId, content });
             }
             const body = json(response);
             if (body.code !== 200) throw new Error("Failed to send comment");
@@ -1973,15 +2064,15 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "catalog.commentLike": {
             if (!session) throw new Error("Sign-in required");
-            const id = trackId(params.trackId ?? params.id);
+            const { kind, id, threadId } = commentResourceOf(params);
             const cid = String(params.commentId ?? "").trim();
             if (!/^[1-9][0-9]{0,18}$/.test(cid)) throw new Error("Invalid comment ID");
             const like = params.like !== false;
             if (!response) {
                 return accountRequest(like ? "/api/v1/comment/like" : "/api/v1/comment/unlike", {
-                    threadId: "R_SO_4_" + id,
+                    threadId,
                     commentId: cid
-                }, session, { step: "commentLike", cid, like });
+                }, session, { step: "commentLike", kind, id, cid, like });
             }
             const body = json(response);
             if (body.code !== 200) throw new Error("Comment like failed");
