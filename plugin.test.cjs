@@ -159,6 +159,11 @@ test("local lyrics require an unambiguous exact title and artist; provider track
     const body = { code: 200, lrc: { lyric: "[00:01.00]lyrics" }, tlyric: { lyric: "[00:01.00]译文" } };
     const result = run("lyrics.match", params, { body, continuation: next.continuation });
     assert.equal(result.lrc, "[00:01.00]lyrics\n[00:01.00]译文");
+    const drifted = run("lyrics.match", params, {
+        body: { code: 200, lrc: { lyric: "[00:12.340]Hello" }, tlyric: { lyric: "[00:12.380]你好" } },
+        continuation: next.continuation
+    });
+    assert.equal(drifted.lrc, "[00:12.340]Hello\n[00:12.340]你好");
 });
 
 test("create room seeds the provider queue and selected song within four HTTP requests", () => {

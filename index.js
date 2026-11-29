@@ -597,12 +597,61 @@ function lyricsRequest(id) {
     return post("/api/song/lyric", { id, lv: -1, tv: -1 }, null, { lyrics: true });
 }
 
+function parseLrcTagMs(tag) {
+    const match = /^\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]$/.exec(tag);
+    if (!match) return null;
+    const min = Number(match[1]);
+    const sec = Number(match[2]);
+    const frac = match[3] || "";
+    const ms = frac.length === 1 ? Number(frac) * 100
+        : frac.length === 2 ? Number(frac) * 10
+            : frac.length === 3 ? Number(frac) : 0;
+    return min * 60000 + sec * 1000 + ms;
+}
+
+function alignTranslationTimestamps(lrc, translated) {
+    const lrcTags = [];
+    for (const rawLine of lrc.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const tagRe = /^((?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+)(.*)$/;
+        const m = tagRe.exec(line);
+        if (!m || !m[2].trim()) continue;
+        for (const tag of m[1].match(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g) || []) {
+            const ms = parseLrcTagMs(tag);
+            if (ms != null) lrcTags.push({ ms, tag });
+        }
+    }
+    if (!lrcTags.length) return translated;
+    const exactSet = new Set(lrcTags.map(entry => entry.ms));
+    return translated.split(/\r?\n/).map(rawLine => {
+        const line = rawLine.trim();
+        const m = /^((?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+)(.*)$/.exec(line);
+        if (!m || !m[2].trim()) return rawLine;
+        const body = m[2];
+        const tags = (m[1].match(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g) || []).map(tag => {
+            const ms = parseLrcTagMs(tag);
+            if (ms == null || exactSet.has(ms)) return tag;
+            let best = null;
+            let bestDiff = 151;
+            for (const cand of lrcTags) {
+                const diff = Math.abs(cand.ms - ms);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    best = cand.tag;
+                }
+            }
+            return best ?? tag;
+        });
+        return tags.join("") + body;
+    }).join("\n");
+}
+
 function lyricsResult(body) {
     const lrc = body.lrc?.lyric;
     if (body.code !== 200 || typeof lrc !== "string" || !lrc.trim()) return { type: "no_match" };
     const translated = body.tlyric?.lyric;
     return { type: "lyrics", lrc: typeof translated === "string" && translated.trim()
-        ? lrc + "\n" + translated : lrc };
+        ? lrc + "\n" + alignTranslationTimestamps(lrc, translated) : lrc };
 }
 
 function matchKey(text) {
