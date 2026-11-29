@@ -499,7 +499,7 @@ test("0.5.0 manifest exposes icons and host-native feed/playlist/account/search 
     assert.deepEqual(plDone.tracks.map(t => t.id), ["901", "902"]);
     assert.equal(plDone.hasMore, false);
 
-    const manySongs = Array.from({ length: 20 }, (_, i) => ({
+    const manySongs = Array.from({ length: 30 }, (_, i) => ({
         id: 1000 + i,
         name: "Very Long Song Title " + i + " (Taylor's Version From The Vault)",
         artists: [{ id: i + 1, name: "Taylor Swift / Featured Artist Name " + i }]
@@ -507,13 +507,13 @@ test("0.5.0 manifest exposes icons and host-native feed/playlist/account/search 
     const sStep1 = run("catalog.search", { query: "Taylor", offset: 0, limit: 30 }, {
         body: { code: 200, result: { songs: manySongs, songCount: 100 } }
     });
-    assert.ok(Buffer.byteLength(JSON.stringify(sStep1.continuation)) < 2048);
+    assert.ok(Buffer.byteLength(JSON.stringify(sStep1.continuation)) < 4096);
     const sRes = run("catalog.search", { query: "Taylor", offset: 0, limit: 30 }, {
         continuation: sStep1.continuation,
         body: { code: 200, songs: manySongs.map(s => ({ id: s.id, name: s.name, ar: s.artists, al: { picUrl: "http://p1.music.126.net/s.jpg" } })) }
     });
     assert.equal(sRes.type, "search");
-    assert.equal(sRes.tracks.length, 20);
+    assert.equal(sRes.tracks.length, 30);
     assert.equal(sRes.tracks[0].id, "1000");
     assert.equal(sRes.hasMore, true);
 });
@@ -761,8 +761,12 @@ test("complex search ranks exact artist match first and artist/album operations 
                     const type = Number(form.get("type"));
                     if (type === 100) {
                         return { status: 200, body: JSON.stringify({ code: 200, result: {
-                            artists: [{ id: 44266, name: "Taylor Swift", transNames: ["泰勒·斯威夫特"], albumSize: 40, musicSize: 300, picUrl: "http://p1.music.126.net/ts.jpg" }],
-                            artistCount: 1
+                            artists: [
+                                { id: 44266, name: "Taylor Swift", transNames: ["泰勒·斯威夫特"], albumSize: 40, musicSize: 300, fansSize: 9429510, picId: 109951173321269330, picUrl: "http://p1.music.126.net/ts.jpg" },
+                                { id: 122886548, name: "Taylor Swiftt", albumSize: 1, musicSize: 1, fansSize: 28, picId: 0, picUrl: null },
+                                { id: 56378718, name: "Taylor Swift.", albumSize: 2, musicSize: 15, fansSize: 1435, picId: 12345, picUrl: "http://p1.music.126.net/fake.jpg" }
+                            ],
+                            artistCount: 3
                         } }) };
                     }
                     if (type === 10) {
@@ -833,9 +837,17 @@ test("complex search ranks exact artist match first and artist/album operations 
     assert.equal(search.items[0].type, "artist");
     assert.equal(search.items[0].id, "44266");
     assert.equal(search.items[0].name, "Taylor Swift");
+    assert.equal(search.items.filter(i => i.type === "artist").length, 1);
     assert.ok(search.items.some(i => i.type === "album" && i.id === "189"));
-    assert.ok(search.items.some(i => i.type === "playlist" && i.id === "777"));
+    assert.ok(!search.items.some(i => i.type === "playlist"));
     assert.ok(search.items.some(i => i.type === "track" && i.id === "29482157"));
+
+    const playlistSearch = JSON.parse(JSON.stringify(sandbox.wearRipple({
+        operation: "catalog.search",
+        params: { query: "Taylor Swift", scope: "playlists", limit: 20, offset: 0 },
+        session: ticket
+    })));
+    assert.ok(playlistSearch.items.some(i => i.type === "playlist" && i.id === "777"));
 
     const artist = JSON.parse(JSON.stringify(sandbox.wearRipple({
         operation: "catalog.artist",
@@ -885,6 +897,7 @@ test("song comments fetch, reply preview, send, and like operations work", () =>
                 timeStr: "2023-08-01",
                 likedCount: 1500,
                 liked: true,
+                showFloorComment: { replyCount: 14 },
                 ipLocation: { location: "北京" },
                 user: { userId: 11, nickname: "乐迷A", avatarUrl: "http://p1.music.126.net/u1.jpg", vipType: 11 }
             }],
@@ -902,11 +915,39 @@ test("song comments fetch, reply preview, send, and like operations work", () =>
     assert.equal(list.type, "comments");
     assert.equal(list.total, 42);
     assert.equal(list.hot[0].id, "9001");
+    assert.equal(list.hot[0].replyCount, 14);
     assert.equal(list.hot[0].location, "北京");
     assert.equal(list.hot[0].user.vip, true);
     assert.equal(list.comments[0].replyTo.name, "乐迷A");
     assert.equal(list.hasMore, true);
     assert.equal(list.canComment, true);
+
+    const floorReq = run("catalog.comments", { trackId: "29482157", parentCommentId: "9001", limit: 20 }, { session: ticket });
+    assert.equal(new URL(floorReq.request.url).pathname, "/eapi/resource/comment/floor/get");
+    assert.equal(payload(floorReq.request).parentCommentId, "9001");
+    const floorRes = run("catalog.comments", { trackId: "29482157", parentCommentId: "9001", limit: 20 }, {
+        session: ticket,
+        continuation: floorReq.continuation,
+        body: {
+            code: 200,
+            data: {
+                totalCount: 14,
+                hasMore: true,
+                comments: [{
+                    commentId: 9010,
+                    content: "同感！",
+                    timeStr: "刚刚",
+                    likedCount: 5,
+                    liked: false,
+                    user: { userId: 13, nickname: "乐迷C" }
+                }]
+            }
+        }
+    });
+    assert.equal(floorRes.type, "comments");
+    assert.equal(floorRes.total, 14);
+    assert.equal(floorRes.comments[0].id, "9010");
+    assert.equal(floorRes.hasMore, true);
 
     assert.throws(() => run("catalog.commentSend", { trackId: "29482157", content: "hi" }), /Sign-in required/);
     const addReq = run("catalog.commentSend", { trackId: "29482157", content: "好听" }, { session: ticket });

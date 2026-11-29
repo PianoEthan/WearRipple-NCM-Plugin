@@ -342,6 +342,57 @@ function rankSearchItems(entries, query) {
     });
 }
 
+function artistExactMatch(artist, query) {
+    const qNorm = normalizeSearchKey(query);
+    const qCompact = compactSearchKey(query);
+    if (!qNorm) return false;
+    const names = [
+        artist?.name,
+        artist?.trans,
+        ...(Array.isArray(artist?.alias) ? artist.alias : []),
+        ...(Array.isArray(artist?.transNames) ? artist.transNames : [])
+    ];
+    for (const raw of names) {
+        const n = normalizeSearchKey(raw);
+        if (!n) continue;
+        if (n === qNorm || (qCompact && compactSearchKey(n) === qCompact)) return true;
+    }
+    return false;
+}
+
+function hasArtistArtwork(artist) {
+    return Boolean(artworkUrl(artist?.picUrl)) || Number(artist?.picId) > 0;
+}
+
+function selectComplexArtists(rawArtists, query) {
+    if (!Array.isArray(rawArtists) || !rawArtists.length) return [];
+    const maxFans = rawArtists.reduce((best, a) => Math.max(best, Number(a?.fansSize) || 0), 0);
+    const isLikelyImpostor = (a) => {
+        const fans = Number(a?.fansSize) || 0;
+        const hasArt = hasArtistArtwork(a);
+        const musicSize = Number(a?.musicSize) || 0;
+        const albumSize = Number(a?.albumSize) || 0;
+        if (!hasArt && (maxFans >= 1000 || (fans < 500 && musicSize <= 20 && albumSize <= 5))) return true;
+        if (maxFans >= 5000 && fans < maxFans * 0.02) return true;
+        return false;
+    };
+
+    const exact = rawArtists.filter(a => artistExactMatch(a, query) && !isLikelyImpostor(a));
+    if (exact.length) {
+        const exactMaxFans = exact.reduce((best, a) => Math.max(best, Number(a?.fansSize) || 0), 0);
+        const filteredExact = exact.filter(a => {
+            const fans = Number(a?.fansSize) || 0;
+            if (exactMaxFans >= 5000 && fans < exactMaxFans * 0.05) return false;
+            return true;
+        });
+        return (filteredExact.length ? filteredExact : exact.slice(0, 1)).slice(0, 2);
+    }
+
+    return rawArtists
+        .filter(a => !isLikelyImpostor(a))
+        .slice(0, 2);
+}
+
 function searchScopeOf(params) {
     const scope = String(params.scope ?? "all").trim().toLowerCase();
     return ["all", "songs", "tracks", "artists", "albums", "playlists"].includes(scope) ? scope : "all";
@@ -405,26 +456,26 @@ function fastHostSearch(query, scope, offset, limit, session) {
         return { type: "search", items: ranked, tracks: [], hasMore: more };
     }
 
-    // Complex ("all") search: fetch songs, artists, albums, playlists in parallel on first page.
+    // Complex ("all") search: fetch artists, albums, and songs in parallel on first page (exclude playlists).
     if (offset > 0) {
         return fastHostSearch(query, "songs", offset, limit, session);
     }
     const reqs = [
         post("/api/search/get", { s: query, type: 100, limit: 6, offset: 0 }, session).request,
         post("/api/search/get", { s: query, type: 10, limit: 6, offset: 0 }, session).request,
-        post("/api/search/get", { s: query, type: 1000, limit: 5, offset: 0 }, session).request,
         post("/api/search/get", { s: query, type: 1, limit, offset: 0 }, session).request
     ];
-    const [artistRes, albumRes, playlistRes, songRes] = hostHttpAll(reqs).map(safeJson);
+    const [artistRes, albumRes, songRes] = hostHttpAll(reqs).map(safeJson);
     const entries = [];
-    for (const [rank, a] of (artistRes?.code === 200 ? (artistRes.result?.artists ?? []) : []).slice(0, 6).entries()) {
+    const selectedArtists = selectComplexArtists(
+        artistRes?.code === 200 ? (artistRes.result?.artists ?? []) : [],
+        query
+    );
+    for (const [rank, a] of selectedArtists.entries()) {
         try { entries.push({ item: artistSearchItemOf(a), rank }); } catch (_) {}
     }
     for (const [rank, a] of (albumRes?.code === 200 ? (albumRes.result?.albums ?? []) : []).slice(0, 6).entries()) {
         try { entries.push({ item: albumSearchItemOf(a), rank }); } catch (_) {}
-    }
-    for (const [rank, p] of (playlistRes?.code === 200 ? (playlistRes.result?.playlists ?? []) : []).slice(0, 5).entries()) {
-        try { entries.push({ item: playlistSearchItemOf(p), rank }); } catch (_) {}
     }
     const rawSongs = (songRes?.code === 200 ? (songRes.result?.songs ?? []) : []).slice(0, limit);
     const songDetails = rawSongs.length ? resolveSongDetailsMap(rawSongs.map(s => trackId(s.id)), session) : new Map();
@@ -504,6 +555,7 @@ function commentItemOf(row) {
     const replied = Array.isArray(row.beReplied) ? row.beReplied[0] : null;
     const timeText = String(row.timeStr || formatCommentTime(row.time) || "").trim().slice(0, 40);
     const location = String(row.ipLocation?.location || "").trim().slice(0, 40);
+    const replyCount = Math.max(0, Math.trunc(Number(row.showFloorComment?.replyCount ?? row.replyCount) || 0));
     return {
         id: cid,
         content: String(row.content || "").trim().slice(0, 2000),
@@ -511,6 +563,7 @@ function commentItemOf(row) {
         timeMs: Math.max(0, Math.trunc(Number(row.time) || 0)),
         likeCount: Math.max(0, Math.trunc(Number(row.likedCount) || 0)),
         liked: Boolean(row.liked),
+        ...(replyCount > 0 ? { replyCount } : {}),
         user: {
             ...(uid ? { id: uid } : {}),
             name: String(user.nickname || "网易云用户").slice(0, 80),
@@ -1536,7 +1589,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
             if (!Number.isInteger(offset) || offset < 0 || offset > 990) throw new Error("Invalid page");
             const scope = searchScopeOf(params);
             const limit = hostSearch
-                ? Math.min(20, Math.max(1, Math.trunc(Number(params.limit) || pageSize)))
+                ? Math.min(50, Math.max(1, Math.trunc(Number(params.limit) || pageSize)))
                 : pageSize;
             if (hostSearch && globalThis.wrHost?.http) {
                 return fastHostSearch(query, scope, offset, limit, session);
@@ -1679,9 +1732,36 @@ function dispatchOperation({ operation, params, session, response, continuation 
         }
         case "catalog.comments": {
             const id = trackId(params.trackId ?? params.id);
+            const parentCommentId = params.parentCommentId ? String(params.parentCommentId).trim() : "";
+            if (parentCommentId && !/^[1-9][0-9]{0,18}$/.test(parentCommentId)) throw new Error("Invalid comment ID");
             const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
             const limit = Math.min(30, Math.max(1, Math.trunc(Number(params.limit ?? 20) || 20)));
             const beforeTime = Math.max(0, Math.trunc(Number(params.beforeTime ?? 0) || 0));
+            if (parentCommentId) {
+                if (!response) {
+                    return eapiCall("/api/resource/comment/floor/get", {
+                        parentCommentId,
+                        threadId: "R_SO_4_" + id,
+                        limit,
+                        time: beforeTime > 0 ? beforeTime : -1
+                    }, session, { step: "commentFloor", id, parentCommentId, limit });
+                }
+                const body = json(response);
+                if (body.code !== 200) throw new Error("Comment replies unavailable");
+                const data = body.data ?? {};
+                const comments = (data.comments ?? []).map(commentItemOf).filter(Boolean);
+                const total = Math.max(comments.length, Math.trunc(Number(data.totalCount) || 0));
+                const hasMore = Boolean(data.hasMore);
+                return {
+                    type: "comments",
+                    trackId: id,
+                    total,
+                    hot: [],
+                    comments,
+                    hasMore,
+                    canComment: Boolean(session)
+                };
+            }
             if (!response) {
                 return eapiCall("/api/v1/resource/comments/R_SO_4_" + id, {
                     rid: "R_SO_4_" + id,
