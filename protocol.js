@@ -140,10 +140,24 @@ function weapi(path, values, context, continuation = {}, fixedKey = null) {
     const bodyJson = JSON.stringify({ ...values, csrf_token: csrf });
     const params = weapiAesCbcBase64(weapiAesCbcBase64(bodyJson, weapiPresetKey), secretKey);
     const encSecKey = secretKey === weapiFallbackKey ? weapiFallbackEncSecKey : weapiRsaEncrypt(secretKey);
+    const rawId = String(device.id || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+    const nuid = (rawId + "0123456789abcdef0123456789abcdef").slice(0, 32);
+    const wnmcidPrefix = Array.from({ length: 6 }, (_, idx) =>
+        String.fromCharCode(97 + (parseInt(nuid[idx] || "0", 16) % 26))
+    ).join("");
+    const wnmcid = `${wnmcidPrefix}.${Number(device.buildver || 1768990079) * 1000}.01.0`;
     const cookieParts = [
         ["os", "pc"],
         ["appver", "3.0.18.203152"],
-        ["deviceId", device.id]
+        ["osver", "Microsoft-Windows-10-Professional-build-22631-64bit"],
+        ["channel", "netease"],
+        ["versioncode", "6006066"],
+        ["resolution", "2268x1080"],
+        ["deviceId", device.id],
+        ["ntes_kaola_ad", "1"],
+        ["_ntes_nuid", nuid],
+        ["WNMCID", wnmcid],
+        ["WEVNSM", "1.0.0"]
     ];
     for (const key of ["MUSIC_U", "MUSIC_A", "__csrf", "NMTID"]) {
         if (cookies[key]) cookieParts.push([key, cookies[key]]);

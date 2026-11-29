@@ -886,6 +886,25 @@ function cacheArtistFollow(session, aid, followed) {
     if (key) cache.set(key, Boolean(followed), 60 * 1000);
 }
 
+function collectionSaveCacheKey(session, kind, id) {
+    const u = userCacheKey(session);
+    return u ? `colSave:${u}:${kind}:${id}` : null;
+}
+
+function cachedCollectionSave(session, kind, id) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? collectionSaveCacheKey(session, kind, id) : null;
+    if (!key) return null;
+    const value = cache.get(key);
+    return typeof value === "boolean" ? value : null;
+}
+
+function cacheCollectionSave(session, kind, id, saved) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? collectionSaveCacheKey(session, kind, id) : null;
+    if (key) cache.set(key, Boolean(saved), 60 * 1000);
+}
+
 function trackShareUrl(id) {
     return origin + "/song?id=" + trackId(id);
 }
@@ -1732,7 +1751,8 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const uid = session ? cachedUserId(session) : null;
             const creatorId = pl.creator?.userId ? String(pl.creator.userId) : (pl.userId ? String(pl.userId) : null);
             const isOwn = Boolean((uid && creatorId === uid) || Number(pl.specialType) === 5);
-            const saved = Boolean(pl.subscribed);
+            const cachedSaved = session ? cachedCollectionSave(session, "playlist", pid) : null;
+            const saved = typeof cachedSaved === "boolean" ? cachedSaved : Boolean(pl.subscribed);
             const canSave = Boolean(session) && !isOwn;
             const commentCount = Math.max(0, Math.trunc(Number(pl.commentCount) || 0));
             const allIds = (pl.trackIds ?? []).map(entry => {
@@ -1933,7 +1953,10 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const year = Number(album.publishTime) > 0
                 ? String(new Date(Number(album.publishTime)).getUTCFullYear()) : "";
             const subtitle = [artists, year].filter(Boolean).join(" · ").slice(0, 160);
-            const saved = Boolean(dynamic?.isSub ?? dynamic?.subscribed ?? album.info?.liked);
+            const cachedAlbumSaved = session ? cachedCollectionSave(session, "album", aid) : null;
+            const saved = typeof cachedAlbumSaved === "boolean"
+                ? cachedAlbumSaved
+                : Boolean(dynamic?.isSub ?? dynamic?.subscribed ?? album.info?.liked);
             const commentCount = Math.max(
                 0,
                 Math.trunc(Number(dynamic?.commentCount ?? album.info?.commentCount) || 0)
@@ -1962,6 +1985,38 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const rawId = String(params.id ?? params.playlistId ?? params.albumId ?? "").trim().replace(/^album-/, "");
             const targetId = trackId(rawId);
             const saved = params.saved !== false;
+            const isAcceptedSaveCode = code => {
+                const n = Number(code);
+                return (n >= 200 && n < 300) || (saved && n === 501);
+            };
+            if (!response && globalThis.wrHost?.http && kind === "playlist") {
+                const weapiRes = safeJson(globalThis.wrHost.http(
+                    weapiAccountRequest(
+                        saved ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe",
+                        { id: targetId },
+                        session
+                    ).request
+                ));
+                if (weapiRes && isAcceptedSaveCode(weapiRes.code)) {
+                    cacheCollectionSave(session, kind, targetId, saved);
+                    return { type: "collectionSave", kind, id: targetId, saved };
+                }
+                const eapiRes = safeJson(globalThis.wrHost.http(
+                    accountRequest(
+                        saved ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe",
+                        { id: Number(targetId), checkToken: legacyCheckToken },
+                        session,
+                        {},
+                        { "X-antiCheatToken": legacyCheckToken }
+                    ).request
+                ));
+                if (eapiRes && isAcceptedSaveCode(eapiRes.code)) {
+                    cacheCollectionSave(session, kind, targetId, saved);
+                    return { type: "collectionSave", kind, id: targetId, saved };
+                }
+                const errCode = weapiRes?.code ?? eapiRes?.code ?? "unknown";
+                throw new Error("Playlist save failed (" + errCode + ")");
+            }
             if (!response) {
                 if (kind === "album") {
                     return weapiAccountRequest(
@@ -1971,16 +2026,16 @@ function dispatchOperation({ operation, params, session, response, continuation 
                         { step: "collectionSave", kind, id: targetId, saved }
                     );
                 }
-                return accountRequest(
+                return weapiAccountRequest(
                     saved ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe",
-                    { id: targetId, checkToken: legacyCheckToken },
+                    { id: targetId },
                     session,
-                    { step: "collectionSave", kind, id: targetId, saved },
-                    { "X-antiCheatToken": legacyCheckToken }
+                    { step: "collectionSave", kind, id: targetId, saved }
                 );
             }
             const body = json(response);
-            if (Number(body.code) < 200 || Number(body.code) >= 300) throw new Error("Collection save failed");
+            if (!isAcceptedSaveCode(body.code)) throw new Error("Collection save failed (" + body.code + ")");
+            cacheCollectionSave(session, kind, targetId, saved);
             return { type: "collectionSave", kind, id: targetId, saved };
         }
         case "catalog.artist": {

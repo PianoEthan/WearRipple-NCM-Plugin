@@ -925,9 +925,11 @@ test("complex search ranks exact artist match first and artist/album operations 
     assert.equal(album.tracks[0].id, "29482158");
 
     const plSaveReq = run("catalog.collectionSave", { kind: "playlist", id: "1001", saved: true }, { session: ticket });
-    assert.equal(new URL(plSaveReq.request.url).pathname, "/eapi/playlist/subscribe");
-    assert.ok(plSaveReq.request.headers.Cookie.includes("X-antiCheatToken="));
-    assert.ok(payload(plSaveReq.request).checkToken);
+    assert.equal(new URL(plSaveReq.request.url).pathname, "/weapi/playlist/subscribe");
+    assert.equal(new URL(plSaveReq.request.url).hostname, "music.163.com");
+    assert.ok(plSaveReq.request.headers.Cookie.includes("MUSIC_U=ticket"));
+    assert.ok(plSaveReq.request.headers.Cookie.includes("_ntes_nuid="));
+    assert.equal(payload(plSaveReq.request).encSecKey.length, 256);
     const plSaveDone = run("catalog.collectionSave", { kind: "playlist", id: "1001", saved: true }, {
         session: ticket, continuation: plSaveReq.continuation, body: { code: 200 }
     });
