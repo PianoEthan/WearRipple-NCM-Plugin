@@ -516,8 +516,13 @@ function buildArtistDetail(aid, artistBody, albumsBody, followBody, descBody, se
         text: String(sec?.txt || "").trim().slice(0, 4000)
     })).filter(sec => sec.title || sec.text);
     const bio = String(descBody?.briefDesc || art.briefDesc || "").trim().slice(0, 4000);
-    const fansCount = Math.max(0, Math.trunc(Number(followBody?.data?.fansCnt ?? art.fansCount ?? 0) || 0));
-    const followed = Boolean(followBody?.data?.isFollow ?? art.followed);
+    const remoteFollowed = Boolean(followBody?.data?.isFollow ?? art.followed);
+    const cachedFollow = session ? cachedArtistFollow(session, aid) : null;
+    const followed = typeof cachedFollow === "boolean" ? cachedFollow : remoteFollowed;
+    let fansCount = Math.max(0, Math.trunc(Number(followBody?.data?.fansCnt ?? art.fansCount ?? 0) || 0));
+    if (typeof cachedFollow === "boolean" && cachedFollow !== remoteFollowed) {
+        fansCount = Math.max(0, fansCount + (cachedFollow ? 1 : -1));
+    }
     return {
         type: "artist",
         id: aid,
@@ -860,6 +865,25 @@ function cacheLikedTrack(session, id, liked) {
     const cache = globalThis.wrHost?.cache;
     const key = cache ? likedTrackCacheKey(session, id) : null;
     if (key) cache.set(key, Boolean(liked), 60 * 1000);
+}
+
+function artistFollowCacheKey(session, aid) {
+    const u = userCacheKey(session);
+    return u ? `artistFollow:${u}:${aid}` : null;
+}
+
+function cachedArtistFollow(session, aid) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? artistFollowCacheKey(session, aid) : null;
+    if (!key) return null;
+    const value = cache.get(key);
+    return typeof value === "boolean" ? value : null;
+}
+
+function cacheArtistFollow(session, aid, followed) {
+    const cache = globalThis.wrHost?.cache;
+    const key = cache ? artistFollowCacheKey(session, aid) : null;
+    if (key) cache.set(key, Boolean(followed), 60 * 1000);
 }
 
 function trackShareUrl(id) {
@@ -1940,7 +1964,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const saved = params.saved !== false;
             if (!response) {
                 if (kind === "album") {
-                    return accountRequest(
+                    return weapiAccountRequest(
                         saved ? "/api/album/sub" : "/api/album/unsub",
                         { id: targetId },
                         session,
@@ -1956,7 +1980,7 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 );
             }
             const body = json(response);
-            if (body.code !== 200) throw new Error("Collection save failed");
+            if (Number(body.code) < 200 || Number(body.code) >= 300) throw new Error("Collection save failed");
             return { type: "collectionSave", kind, id: targetId, saved };
         }
         case "catalog.artist": {
@@ -1997,13 +2021,14 @@ function dispatchOperation({ operation, params, session, response, continuation 
             const aid = trackId(params.artistId ?? params.id);
             const follow = params.follow !== false;
             if (!response) {
-                return accountRequest(follow ? "/api/artist/sub" : "/api/artist/unsub", {
+                return weapiAccountRequest(follow ? "/api/artist/sub" : "/api/artist/unsub", {
                     artistId: aid,
-                    artistIds: JSON.stringify([Number(aid)])
+                    artistIds: JSON.stringify([aid])
                 }, session, { step: "artistFollow", aid, follow });
             }
             const body = json(response);
-            if (body.code !== 200) throw new Error("Artist follow failed");
+            if (Number(body.code) < 200 || Number(body.code) >= 300) throw new Error("Artist follow failed");
+            cacheArtistFollow(session, aid, follow);
             return { type: "artistFollow", id: aid, followed: follow };
         }
         case "catalog.comments": {

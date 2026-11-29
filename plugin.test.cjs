@@ -12,8 +12,12 @@ const pollParams = { key: "test-key", device, cookies: {} };
 
 // Independent native-crypto decoder checks what the service actually receives.
 function payload(request) {
-    const params = new URLSearchParams(request.body).get("params");
-    if (!params) return Object.fromEntries(new URLSearchParams(request.body));
+    const form = new URLSearchParams(request.body);
+    const params = form.get("params");
+    if (!params) return Object.fromEntries(form);
+    if (form.get("encSecKey")) {
+        return { params, encSecKey: form.get("encSecKey") };
+    }
     const decipher = createDecipheriv("aes-128-ecb", Buffer.from("e82ckenh8dichen8"), null);
     const plain = Buffer.concat([decipher.update(Buffer.from(params, "hex")), decipher.final()]).toString();
     const [path, json, digest] = plain.split("-36cd479b6b5-");
@@ -930,8 +934,10 @@ test("complex search ranks exact artist match first and artist/album operations 
     assert.deepEqual(plSaveDone, { type: "collectionSave", kind: "playlist", id: "1001", saved: true });
 
     const alSaveReq = run("catalog.collectionSave", { kind: "album", id: "album-189", saved: false }, { session: ticket });
-    assert.equal(new URL(alSaveReq.request.url).pathname, "/eapi/album/unsub");
-    assert.equal(payload(alSaveReq.request).id, "189");
+    assert.equal(new URL(alSaveReq.request.url).pathname, "/weapi/album/unsub");
+    assert.equal(new URL(alSaveReq.request.url).hostname, "music.163.com");
+    assert.equal(alSaveReq.request.headers.Referer, "https://music.163.com");
+    assert.equal(payload(alSaveReq.request).encSecKey.length, 256);
 
     const plCommentsReq = run("catalog.comments", { targetType: "playlist", targetId: "1001", offset: 0, limit: 20 }, { session: ticket });
     assert.equal(new URL(plCommentsReq.request.url).pathname, "/eapi/v1/resource/comments/A_PL_0_1001");
@@ -939,11 +945,45 @@ test("complex search ranks exact artist match first and artist/album operations 
     assert.equal(new URL(alCommentsReq.request.url).pathname, "/eapi/v1/resource/comments/R_AL_3_189");
 
     const followReq = run("catalog.artistFollow", { artistId: "44266", follow: true }, { session: ticket });
-    assert.equal(new URL(followReq.request.url).pathname, "/eapi/artist/sub");
+    assert.equal(new URL(followReq.request.url).pathname, "/weapi/artist/sub");
+    assert.equal(new URL(followReq.request.url).hostname, "music.163.com");
+    assert.equal(new URL(followReq.request.url).searchParams.get("csrf_token"), "fake_csrf");
+    assert.ok(followReq.request.headers.Cookie.includes("MUSIC_U=ticket"));
+    assert.equal(payload(followReq.request).encSecKey.length, 256);
     const followDone = run("catalog.artistFollow", { artistId: "44266", follow: true }, {
         session: ticket, continuation: followReq.continuation, body: { code: 200 }
     });
     assert.deepEqual(followDone, { type: "artistFollow", id: "44266", followed: true });
+
+    // Verify fallback WEAPI key pair when BigInt is unavailable in a constrained JS engine
+    const noBigIntSandbox = vm.createContext({ BigInt: undefined });
+    source.runInContext(noBigIntSandbox);
+    const fallbackFollowReq = JSON.parse(JSON.stringify(noBigIntSandbox.wearRipple({
+        operation: "catalog.artistFollow",
+        params: { artistId: "44266", follow: true },
+        session: ticket
+    })));
+    const fallbackForm = payload(fallbackFollowReq.request);
+    assert.equal(
+        fallbackForm.encSecKey,
+        "35701388baf89fed412e11269b9c76625d095ecaf17f03fa018abe19ea2d38b949debf242ee39a71ca1f6cda71b1b86a45aa909ee27f7e78e267d34e732f0de948206c3340a788d0003372183e2f753c1f78b66ac23d134ac1fc9b993156520ea826b8aa89a962d4491b4b8d7e08738e1da9b07aa39bf4a7ef0b1c210728cd52"
+    );
+    const iv = Buffer.from("0102030405060708");
+    const step2Decipher = createDecipheriv("aes-128-cbc", Buffer.from("0123456789abcdef"), iv);
+    const innerBase64 = Buffer.concat([
+        step2Decipher.update(Buffer.from(fallbackForm.params, "base64")),
+        step2Decipher.final()
+    ]).toString("utf8");
+    const step1Decipher = createDecipheriv("aes-128-cbc", Buffer.from("0CoJUm6Qyw8W8jud"), iv);
+    const decryptedWeapi = JSON.parse(Buffer.concat([
+        step1Decipher.update(Buffer.from(innerBase64, "base64")),
+        step1Decipher.final()
+    ]).toString("utf8"));
+    assert.deepEqual(decryptedWeapi, {
+        artistId: "44266",
+        artistIds: "[\"44266\"]",
+        csrf_token: "fake_csrf"
+    });
 });
 
 test("song comments fetch, reply preview, send, and like operations work", () => {

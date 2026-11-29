@@ -3,6 +3,15 @@
 // Wire layout and client profile follow libncm 06db142e1d7f1ad1c23d187dcad593a009faad68,
 // src/protocol.cpp. Cryptographic primitives are the unmodified CryptoJS modules.
 const eapiOrigin = "https://interfacepc.music.163.com";
+const weapiOrigin = "https://music.163.com";
+const desktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
+const webUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+const weapiPresetKey = "0CoJUm6Qyw8W8jud";
+const weapiIv = "0102030405060708";
+const weapiFallbackKey = "0123456789abcdef";
+const weapiFallbackEncSecKey = "35701388baf89fed412e11269b9c76625d095ecaf17f03fa018abe19ea2d38b949debf242ee39a71ca1f6cda71b1b86a45aa909ee27f7e78e267d34e732f0de948206c3340a788d0003372183e2f753c1f78b66ac23d134ac1fc9b993156520ea826b8aa89a962d4491b4b8d7e08738e1da9b07aa39bf4a7ef0b1c210728cd52";
+const weapiModulusHex = "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7";
+const weapiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const cookieValuePattern = /^[a-zA-Z0-9%._~+=/-]{1,4000}$/;
 
 function newDevice() {
@@ -82,7 +91,7 @@ function eapi(path, values, context, continuation = {}, extraHeader = null) {
             method: "POST", url: eapiOrigin + path.replace(/^\/api\//, "/eapi/"),
             headers: {
                 "Content-Type": "application/x-www-form-urlencoded", Accept: "*/*",
-                "User-Agent": "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)",
+                "User-Agent": desktopUserAgent,
                 Cookie: Object.keys(header).sort().map(key => encodeURIComponent(key) + "=" +
                     encodeURIComponent(header[key])).join("; ")
             },
@@ -94,4 +103,70 @@ function eapi(path, values, context, continuation = {}, extraHeader = null) {
 
 function accountRequest(path, values, session, continuation = {}, extraHeader = null) {
     return eapi(path, values, credentials(session), continuation, extraHeader);
+}
+
+function weapiRsaEncrypt(secretKey) {
+    if (typeof BigInt !== "function") return weapiFallbackEncSecKey;
+    const mod = BigInt("0x" + weapiModulusHex);
+    let hex = "";
+    for (let i = secretKey.length - 1; i >= 0; i--) {
+        hex += secretKey.charCodeAt(i).toString(16).padStart(2, "0");
+    }
+    const base = BigInt("0x" + hex) % mod;
+    let x = base;
+    for (let i = 0; i < 16; i++) x = (x * x) % mod;
+    return ((x * base) % mod).toString(16).padStart(256, "0");
+}
+
+function weapiAesCbcBase64(text, keyText) {
+    const encrypted = CryptoJS.AES.encrypt(
+        CryptoJS.enc.Utf8.parse(text),
+        CryptoJS.enc.Utf8.parse(keyText),
+        {
+            iv: CryptoJS.enc.Utf8.parse(weapiIv),
+            mode: CryptoJS.mode.CBC,
+            padding: CryptoJS.pad.Pkcs7
+        }
+    );
+    return encrypted.ciphertext.toString(CryptoJS.enc.Base64);
+}
+
+function weapi(path, values, context, continuation = {}, fixedKey = null) {
+    const { device, cookies } = context;
+    const csrf = cookies.__csrf ?? "";
+    const secretKey = fixedKey || (typeof BigInt === "function"
+        ? Array.from({ length: 16 }, () => weapiAlphabet[Math.floor(Math.random() * weapiAlphabet.length)]).join("")
+        : weapiFallbackKey);
+    const bodyJson = JSON.stringify({ ...values, csrf_token: csrf });
+    const params = weapiAesCbcBase64(weapiAesCbcBase64(bodyJson, weapiPresetKey), secretKey);
+    const encSecKey = secretKey === weapiFallbackKey ? weapiFallbackEncSecKey : weapiRsaEncrypt(secretKey);
+    const cookieParts = [
+        ["os", "pc"],
+        ["appver", "3.0.18.203152"],
+        ["deviceId", device.id]
+    ];
+    for (const key of ["MUSIC_U", "MUSIC_A", "__csrf", "NMTID"]) {
+        if (cookies[key]) cookieParts.push([key, cookies[key]]);
+    }
+    const wirePath = path.replace(/^\/api\//, "/weapi/") +
+        (csrf ? "?csrf_token=" + encodeURIComponent(csrf) : "");
+    return {
+        type: "http",
+        request: {
+            method: "POST",
+            url: weapiOrigin + wirePath,
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": weapiOrigin,
+                "User-Agent": webUserAgent,
+                "Cookie": cookieParts.map(([k, v]) => k + "=" + v).join("; ")
+            },
+            body: "params=" + encodeURIComponent(params) + "&encSecKey=" + encodeURIComponent(encSecKey)
+        },
+        continuation
+    };
+}
+
+function weapiAccountRequest(path, values, session, continuation = {}) {
+    return weapi(path, values, credentials(session), continuation);
 }
