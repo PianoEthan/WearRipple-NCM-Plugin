@@ -1169,4 +1169,48 @@ test("track like status, toggle like, and share link operations work", () => {
         shareUrl: "https://music.163.com/song?id=29482157",
         shareText: "分享 Taylor Swift 的单曲《Cruel Summer》 https://music.163.com/song?id=29482157 (来自@网易云音乐)"
     });
+
+    const detailReq = run("catalog.trackDetail", { trackId: "29482157" }, { session: ticket });
+    assert.equal(new URL(detailReq.request.url).pathname, "/eapi/v3/song/detail");
+    const detailRes = run("catalog.trackDetail", { trackId: "29482157" }, {
+        session: ticket,
+        continuation: detailReq.continuation,
+        body: {
+            code: 200,
+            songs: [{
+                id: 29482157,
+                name: "Cruel Summer",
+                no: 2,
+                cd: "01",
+                publishTime: 1566518400000,
+                ar: [{ name: "Taylor Swift" }],
+                al: { id: 189, name: "Lover", picUrl: "http://p1.music.126.net/lover.jpg" }
+            }]
+        }
+    });
+    assert.equal(detailRes.type, "trackDetail");
+    assert.equal(detailRes.album, "Lover");
+    assert.equal(detailRes.trackNumber, 2);
+    assert.equal(detailRes.discNumber, 1);
+    assert.equal(detailRes.year, "2019");
+
+    assert.throws(() => run("library.savedAlbums"), /Sign-in required/);
+    const savedAlbumsReq = run("library.savedAlbums", { offset: 0, limit: 20 }, { session: ticket });
+    assert.equal(new URL(savedAlbumsReq.request.url).pathname, "/weapi/album/sublist");
+    const savedAlbumsRes = run("library.savedAlbums", { offset: 0, limit: 20 }, {
+        session: ticket,
+        continuation: savedAlbumsReq.continuation,
+        body: {
+            code: 200,
+            count: 2,
+            hasMore: false,
+            data: [
+                { id: 189, name: "1989", size: 13, picUrl: "http://p1.music.126.net/1989.jpg", artists: [{ name: "Taylor Swift" }] }
+            ]
+        }
+    });
+    assert.equal(savedAlbumsRes.type, "savedAlbums");
+    assert.equal(savedAlbumsRes.total, 2);
+    assert.equal(savedAlbumsRes.albums[0].id, "189");
+    assert.equal(savedAlbumsRes.albums[0].title, "1989");
 });

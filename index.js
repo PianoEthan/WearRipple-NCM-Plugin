@@ -2252,6 +2252,91 @@ function dispatchOperation({ operation, params, session, response, continuation 
                 shareText: trackShareCopy(id, title, artist)
             };
         }
+        case "catalog.trackDetail": {
+            const id = trackId(params.trackId ?? params.id ?? params.track?.id);
+            let body;
+            let albumBody = null;
+            if (!response && globalThis.wrHost?.http) {
+                body = safeJson(globalThis.wrHost.http(
+                    eapiCall("/api/v3/song/detail", { c: JSON.stringify([{ id: Number(id) }]) }, session).request
+                ));
+                const song0 = body?.code === 200
+                    ? (body.songs ?? []).find(s => String(s.id) === id) ?? body.songs?.[0]
+                    : null;
+                const alId = song0?.al?.id ?? song0?.album?.id;
+                if (alId && /^[1-9][0-9]{0,14}$/.test(String(alId))) {
+                    albumBody = safeJson(globalThis.wrHost.http(
+                        eapiCall("/api/v1/album/" + String(alId), {}, session).request
+                    ));
+                }
+            } else {
+                if (!response) {
+                    return eapiCall("/api/v3/song/detail", { c: JSON.stringify([{ id: Number(id) }]) }, session, {
+                        step: "trackDetail",
+                        id
+                    });
+                }
+                body = json(response);
+            }
+            if (!body || body.code !== 200) throw new Error("Track detail unavailable");
+            const song = (body.songs ?? []).find(s => String(s.id) === id) ?? body.songs?.[0];
+            if (!song) throw new Error("Track not found");
+            const artists = (song.ar ?? song.artists ?? []).map(a => a?.name).filter(Boolean).join(" / ").slice(0, 160);
+            const albumObj = albumBody?.code === 200 && albumBody.album ? albumBody.album : (song.al ?? song.album ?? {});
+            const albumName = String(albumObj?.name ?? song.al?.name ?? song.album?.name ?? "").trim().slice(0, 120);
+            const albumArtists = (albumObj?.artists ?? (albumObj?.artist ? [albumObj.artist] : []))
+                .map(a => a?.name).filter(Boolean).join(" / ").slice(0, 160);
+            const trackNumber = Math.max(0, Math.trunc(Number(song.no) || 0));
+            const discMatch = String(song.cd ?? "").trim().match(/^(\d+)/);
+            const discNumber = discMatch ? Math.max(0, Math.trunc(Number(discMatch[1]) || 0)) : 0;
+            const trackTotal = Math.max(0, Math.trunc(Number(albumObj?.size ?? albumBody?.songs?.length) || 0));
+            const rawPub = Number(albumObj?.publishTime ?? song.publishTime ?? 0);
+            let year = "";
+            if (rawPub > 0) {
+                const y = new Date(rawPub).getUTCFullYear();
+                if (y >= 1900 && y <= 2100) year = String(y);
+            }
+            const artwork = artworkOf(song) ?? artworkUrl(albumObj?.picUrl ?? albumObj?.blurPicUrl);
+            return {
+                type: "trackDetail",
+                id,
+                title: String(song.name || "未知曲目").slice(0, 120),
+                artist: artists,
+                ...(albumName ? { album: albumName } : {}),
+                ...(albumArtists ? { albumArtist: albumArtists } : {}),
+                ...(artwork ? { artwork } : {}),
+                ...(trackNumber > 0 ? { trackNumber } : {}),
+                ...(trackTotal > 0 ? { trackTotal } : {}),
+                ...(discNumber > 0 ? { discNumber } : {}),
+                ...(year ? { year } : {})
+            };
+        }
+        case "library.savedAlbums": {
+            if (!session) throw new Error("Sign-in required");
+            const offset = Math.max(0, Math.trunc(Number(params.offset ?? 0) || 0));
+            const limit = Math.min(50, Math.max(1, Math.trunc(Number(params.limit ?? 30) || 30)));
+            if (!response) {
+                return weapiAccountRequest("/api/album/sublist", {
+                    offset,
+                    limit,
+                    total: true
+                }, session, { step: "savedAlbums", offset, limit });
+            }
+            const body = json(response);
+            if (body.code !== 200) throw new Error("Saved albums unavailable");
+            const albums = [];
+            for (const row of (body.data ?? [])) {
+                try { albums.push(albumSearchItemOf(row)); } catch (_) {}
+            }
+            const total = Math.max(albums.length, Math.trunc(Number(body.count) || 0));
+            const hasMore = Boolean(body.hasMore) || (albums.length === limit && offset + albums.length < total);
+            return {
+                type: "savedAlbums",
+                albums,
+                total,
+                hasMore
+            };
+        }
         case "catalog.track": {
             const track = params.tracks?.[params.index];
             if (!track) throw new Error("Track missing");
