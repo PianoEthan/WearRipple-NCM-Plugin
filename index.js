@@ -660,16 +660,225 @@ function alignTranslationTimestamps(lrc, translated) {
     }).join("\n");
 }
 
+function utf8ByteLength(text) {
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xD800 && code <= 0xDBFF) {
+            bytes += 4;
+            i += 1;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
 function lyricsResult(body) {
     const lrc = body.lrc?.lyric;
     if (body.code !== 200 || typeof lrc !== "string" || !lrc.trim()) return { type: "no_match" };
     const translated = body.tlyric?.lyric;
-    return { type: "lyrics", lrc: typeof translated === "string" && translated.trim()
-        ? lrc + "\n" + alignTranslationTimestamps(lrc, translated) : lrc };
+    const combined = typeof translated === "string" && translated.trim()
+        ? lrc + "\n" + alignTranslationTimestamps(lrc, translated)
+        : lrc;
+    const selected = utf8ByteLength(combined) <= 24 * 1024 ? combined
+        : utf8ByteLength(lrc) <= 24 * 1024 ? lrc : "";
+    return selected ? { type: "lyrics", lrc: selected } : { type: "no_match" };
 }
 
 function matchKey(text) {
-    return String(text).normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+    return String(text ?? "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function cleanLyricsArtist(text) {
+    const trimmed = String(text ?? "").trim();
+    if (!trimmed) return "";
+    const normalized = matchKey(trimmed);
+    if (normalized === "unknown" || normalized === "unknown artist" || normalized === "<unknown>" || trimmed === "未知歌手") {
+        return "";
+    }
+    return trimmed;
+}
+
+function songArtistsOf(song) {
+    return (song?.ar ?? song?.artists ?? song?.song?.artists ?? [])
+        .map(item => String(item?.name ?? "").trim())
+        .filter(Boolean);
+}
+
+function songAlbumName(song) {
+    return String(song?.al?.name ?? song?.album?.name ?? song?.song?.album?.name ?? "").trim();
+}
+
+function songDurationMs(song) {
+    const raw = Number(song?.dt ?? song?.duration ?? song?.song?.duration ?? 0);
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+}
+
+function baseTitleKey(text) {
+    return matchKey(String(text ?? "").replace(/[\(\（\[【][^\)\）\]】]*[\)\）\]】]/g, " "));
+}
+
+function splitArtistTokens(text) {
+    return String(text ?? "")
+        .split(/(?:\s*[,/&;、，；×+]\s*|\s+(?:feat\.?|ft\.?|with|and)\s+)/i)
+        .map(part => matchKey(part))
+        .filter(Boolean);
+}
+
+function artistsOverlapScore(songArtists, queryArtist) {
+    const cleanQuery = cleanLyricsArtist(queryArtist);
+    if (!cleanQuery) return 0;
+    const songJoined = matchKey(songArtists.join(" / "));
+    const queryJoined = matchKey(cleanQuery);
+    if (songJoined && songJoined === queryJoined) return 80;
+    const songTokens = songArtists.flatMap(splitArtistTokens);
+    const queryTokens = splitArtistTokens(cleanQuery);
+    if (!songTokens.length || !queryTokens.length) return 0;
+    const songSet = new Set(songTokens);
+    const querySet = new Set(queryTokens);
+    if (queryTokens.every(token => songSet.has(token))) {
+        return songSet.size === querySet.size ? 75 : 55;
+    }
+    if (songTokens.every(token => querySet.has(token))) return 50;
+    const songCompact = songTokens.map(compactSearchKey);
+    const queryCompact = queryTokens.map(compactSearchKey);
+    if (queryCompact.every(q => songCompact.some(s => s && (s === q || (q.length >= 4 && s.includes(q)))))) {
+        return 45;
+    }
+    return 0;
+}
+
+function hasCoverOrVariantTag(songName, queryTitle) {
+    const variants = [/原唱/i, /cover/i, /翻唱/i, /伴奏/i, /instrumental/i, /karaoke/i, /ktv/i, /dj/i, /remix/i];
+    const songText = matchKey(songName);
+    const queryText = matchKey(queryTitle);
+    return variants.some(re => re.test(songText) && !re.test(queryText));
+}
+
+function pickAutoMatchedSong(songs, criteria) {
+    const title = String(criteria.title ?? "").trim();
+    const artist = cleanLyricsArtist(criteria.artist);
+    const album = matchKey(criteria.album ?? "");
+    const durationMs = Number(criteria.durationMs) > 0 ? Number(criteria.durationMs) : 0;
+    if (!title) return null;
+
+    const queryTitleExact = matchKey(title);
+    const queryTitleCompact = compactSearchKey(title);
+    const queryTitleBase = baseTitleKey(title);
+
+    let best = null;
+    for (let rank = 0; rank < songs.length; rank++) {
+        const song = songs[rank];
+        const name = String(song?.name ?? "").trim();
+        if (!name) continue;
+        const nameExact = matchKey(name);
+        const nameCompact = compactSearchKey(name);
+        const nameBase = baseTitleKey(name);
+        const isCoverOrVariant = hasCoverOrVariantTag(name, title);
+
+        let titleScore = 0;
+        if (nameExact === queryTitleExact) titleScore = 100;
+        else if (queryTitleCompact && nameCompact === queryTitleCompact) titleScore = 90;
+        else if (queryTitleBase && nameBase === queryTitleBase && !isCoverOrVariant) titleScore = 70;
+        if (titleScore === 0) continue;
+
+        const artists = songArtistsOf(song);
+        const artistScore = artist ? artistsOverlapScore(artists, artist) : 0;
+        if (artist && artistScore === 0) continue;
+
+        const songDur = songDurationMs(song);
+        let durationScore = 0;
+        if (durationMs > 0 && songDur > 0) {
+            const diff = Math.abs(songDur - durationMs);
+            if (diff <= 2500) durationScore = 50;
+            else if (diff <= 6000) durationScore = 30;
+            else if (diff <= 12000) durationScore = 10;
+            else if (diff > 45000) continue;
+            else if (diff > 20000) durationScore = -40;
+        }
+        if (!artist && (titleScore < 90 || (durationMs > 0 && (!songDur || Math.abs(songDur - durationMs) > 10000)))) {
+            continue;
+        }
+
+        const songAlbum = matchKey(songAlbumName(song));
+        const albumScore = album && songAlbum && songAlbum === album ? 35 : 0;
+        const cleanBonus = isCoverOrVariant ? -100 : (/\blive\b|现场/i.test(name) && !/\blive\b|现场/i.test(title) ? -25 : 15);
+        const score = titleScore + artistScore + durationScore + albumScore + cleanBonus - rank * 0.5;
+        if (!best || score > best.score) {
+            best = { song, score };
+        }
+    }
+    return best?.song ?? null;
+}
+
+function buildLyricsCandidates(songs, criteria) {
+    const title = String(criteria.title ?? criteria.query ?? "").trim();
+    const artist = cleanLyricsArtist(criteria.artist ?? "");
+    const album = matchKey(criteria.album ?? "");
+    const durationMs = Number(criteria.durationMs) > 0 ? Number(criteria.durationMs) : 0;
+
+    const scored = songs.map((song, rank) => {
+        const name = String(song?.name ?? "").trim();
+        const artists = songArtistsOf(song);
+        const songAlbum = songAlbumName(song);
+        const songDur = songDurationMs(song);
+
+        let score = 0;
+        if (title) {
+            const nameExact = matchKey(name);
+            const qExact = matchKey(title);
+            if (nameExact === qExact) score += 100;
+            else if (compactSearchKey(name) === compactSearchKey(title)) score += 85;
+            else if (baseTitleKey(name) === baseTitleKey(title)) score += 65;
+            else if (nameExact.includes(qExact) || qExact.includes(nameExact)) score += 30;
+        }
+        if (artist) {
+            score += artistsOverlapScore(artists, artist);
+        }
+        if (album && songAlbum && matchKey(songAlbum) === album) score += 25;
+        if (durationMs > 0 && songDur > 0) {
+            const diff = Math.abs(songDur - durationMs);
+            if (diff <= 3000) score += 35;
+            else if (diff <= 8000) score += 15;
+        }
+        if (hasCoverOrVariantTag(name, title)) score -= 30;
+        if ((/\blive\b|现场/i.test(name) || /\blive\b|现场/i.test(songAlbum)) && !/\blive\b|现场/i.test(title)) {
+            score -= 15;
+        }
+        score -= rank * 0.5;
+        return { song, artists, songAlbum, songDur, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+    const candidates = [];
+    for (const entry of scored.slice(0, 15)) {
+        let cid;
+        try {
+            cid = trackId(entry.song?.id);
+        } catch (_) {
+            continue;
+        }
+        const candTitle = String(entry.song?.name || "未知曲目").trim().slice(0, 160);
+        const candArtist = entry.artists.join(" / ").slice(0, 160);
+        const durSec = entry.songDur > 0 ? Math.round(entry.songDur / 1000) : 0;
+        const durText = durSec > 0
+            ? String(Math.floor(durSec / 60)).padStart(2, "0") + ":" + String(durSec % 60).padStart(2, "0")
+            : "";
+        const subtitle = [entry.songAlbum, durText].filter(Boolean).join(" / ").slice(0, 120);
+        candidates.push({
+            id: cid,
+            title: candTitle,
+            artist: candArtist,
+            ...(entry.songAlbum ? { album: entry.songAlbum.slice(0, 160) } : {}),
+            ...(entry.songDur > 0 ? { durationMs: entry.songDur } : {}),
+            format: "lrc",
+            ...(subtitle ? { subtitle } : {})
+        });
+    }
+    return { type: "lyrics.candidates", candidates };
 }
 
 const roomApi = "/api/listen/together";
@@ -2443,19 +2652,42 @@ function dispatchOperation({ operation, params, session, response, continuation 
             return { type: "download", url: item.url.replace(/^http:/, "https:") };
         }
         case "lyrics.get":
-            return response ? lyricsResult(json(response)) : lyricsRequest(trackId(params.trackId));
+            return response ? lyricsResult(json(response)) : lyricsRequest(trackId(params.trackId ?? params.id));
+        case "lyrics.search":
         case "lyrics.match": {
+            const isManualSearch = operation === "lyrics.search" || params.manual === true;
             const title = String(params.title ?? "").trim();
-            const artist = String(params.artist ?? "").trim();
-            if (!title || !artist) return { type: "no_match" };
-            if (!response) return post("/api/search/get", { s: title + " " + artist, type: 1, limit: 10, offset: 0 });
+            const artist = cleanLyricsArtist(params.artist ?? "");
+            const rawQuery = String(params.query ?? "").trim();
+            const searchQuery = isManualSearch
+                ? (rawQuery || [title, artist].filter(Boolean).join(" ")).trim()
+                : [title, artist].filter(Boolean).join(" ").trim();
+            if (isManualSearch) {
+                if (!searchQuery) return { type: "lyrics.candidates", candidates: [] };
+                if (!response) return post("/api/search/get", { s: searchQuery.slice(0, 80), type: 1, limit: 20, offset: 0 }, session);
+                const body = json(response);
+                if (body.code !== 200) return { type: "lyrics.candidates", candidates: [] };
+                return buildLyricsCandidates(body.result?.songs ?? [], {
+                    query: rawQuery,
+                    title,
+                    artist,
+                    album: params.album,
+                    durationMs: params.durationMs
+                });
+            }
+            if (!title) return { type: "no_match" };
+            if (!response) return post("/api/search/get", { s: searchQuery.slice(0, 80), type: 1, limit: 20, offset: 0 }, session);
             const body = json(response);
             if (continuation?.lyrics) return lyricsResult(body);
-            const matches = (body.result?.songs ?? []).filter(song =>
-                matchKey(song.name) === matchKey(title) &&
-                matchKey((song.artists ?? []).map(item => item.name).join(" / ")) === matchKey(artist));
-            if (body.code !== 200 || matches.length !== 1) return { type: "no_match" };
-            return lyricsRequest(trackId(matches[0].id));
+            if (body.code !== 200) return { type: "no_match" };
+            const matchedSong = pickAutoMatchedSong(body.result?.songs ?? [], {
+                title,
+                artist,
+                album: params.album,
+                durationMs: params.durationMs
+            });
+            if (!matchedSong) return { type: "no_match" };
+            return lyricsRequest(trackId(matchedSong.id));
         }
         default:
             throw new Error("Unsupported operation");

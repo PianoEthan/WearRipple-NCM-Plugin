@@ -150,13 +150,26 @@ test("resolve rejects previews and unknown hosts; no account data travels with t
     assert.throws(() => finish({ ...valid, url: "https://not-allowed.test/track.mp3" }));
 });
 
-test("local lyrics require an unambiguous exact title and artist; provider tracks use their ID", () => {
+test("local lyrics match handles multi-release disambiguation, artist separators, and candidate search", () => {
     const params = { title: " Song ", artist: "Ａrtist" };
-    const correct = { id: 244, name: "Song", artists: [{ name: "Artist" }] };
-    const cover = { id: 245, name: "Song", artists: [{ name: "Cover singer" }] };
-    const results = songs => run("lyrics.match", params, { body: { code: 200, result: { songs } } });
+    const correct = { id: 244, name: "Song", duration: 240000, album: { name: "First Album" }, artists: [{ name: "Artist" }] };
+    const altRelease = { id: 246, name: "Song", duration: 190000, album: { name: "Live" }, artists: [{ name: "Artist" }] };
+    const cover = { id: 245, name: "Song (原唱 Artist)", duration: 240000, artists: [{ name: "Cover singer" }] };
+    const results = (songs, extra = {}) => run("lyrics.match", { ...params, ...extra }, { body: { code: 200, result: { songs } } });
+
     assert.equal(results([cover]).type, "no_match");
-    assert.equal(results([correct, { ...correct, id: 246 }]).type, "no_match");
+    // Multi-release disambiguation picks closest duration/album instead of failing with no_match
+    const pickedByDuration = results([altRelease, correct], { durationMs: 240500, album: "First Album" });
+    assert.equal(pickedByDuration.type, "http");
+    assert.equal(new URLSearchParams(pickedByDuration.request.body).get("id"), "244");
+
+    // Multiple artist separators and primary-artist matching
+    const collab = { id: 247, name: "Duet", duration: 210000, ar: [{ name: "Singer A" }, { name: "Singer B" }] };
+    const commaArtists = run("lyrics.match", { title: "Duet", artist: "Singer A, Singer B" }, {
+        body: { code: 200, result: { songs: [collab] } }
+    });
+    assert.equal(new URLSearchParams(commaArtists.request.body).get("id"), "247");
+
     const next = results([correct, cover]);
     assert.equal(new URLSearchParams(next.request.body).get("id"), "244");
     assert.equal(run("lyrics.get", { trackId: "244" }).request.url, next.request.url);
@@ -168,6 +181,18 @@ test("local lyrics require an unambiguous exact title and artist; provider track
         continuation: next.continuation
     });
     assert.equal(drifted.lrc, "[00:12.340]Hello\n[00:12.340]你好");
+
+    // Manual candidate search returns structured lyrics.candidates list
+    const searchStep = run("lyrics.search", { query: "Song Artist", title: "Song", artist: "Artist", manual: true });
+    assert.equal(searchStep.type, "http");
+    const candidateRes = run("lyrics.search", { query: "Song Artist", title: "Song", artist: "Artist", manual: true }, {
+        body: { code: 200, result: { songs: [cover, altRelease, correct] } }
+    });
+    assert.equal(candidateRes.type, "lyrics.candidates");
+    assert.equal(candidateRes.candidates.length, 3);
+    assert.equal(candidateRes.candidates[0].id, "244");
+    assert.equal(candidateRes.candidates[0].format, "lrc");
+    assert.equal(candidateRes.candidates[0].album, "First Album");
 });
 
 test("create room seeds the provider queue and selected song within four HTTP requests", () => {
@@ -433,8 +458,9 @@ test("quality selection produces public preferences and authenticates requests a
     assert.throws(() => run("player.configure", { level: "bogus" }));
 });
 
-test("0.5.0 manifest exposes icons and host-native feed/playlist/account/search contracts", () => {
-    assert.equal(manifest.version, "0.5.0");
+test("0.6.0 manifest exposes icons and host-native feed/playlist/account/search/lyrics contracts", () => {
+    assert.equal(manifest.version, "0.6.0");
+    assert.ok(manifest.operations.includes("lyrics.search"));
     assert.equal(manifest.menuIcon, "menu-icon.svg");
     assert.equal(manifest.icon, "icon.svg");
 
